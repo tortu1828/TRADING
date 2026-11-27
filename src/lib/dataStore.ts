@@ -4278,8 +4278,9 @@ class DataStore {
     selectedReinvestmentCop?: number;
     desiredCapitalIncreaseCop?: number;
     clientRequestId?: string;
+    adminManual?: boolean;
   }): Promise<ReinvestmentRequest> {
-    const { userId, sourceCycleId, modality, selectedReinvestmentCop, desiredCapitalIncreaseCop, clientRequestId } = params;
+    const { userId, sourceCycleId, modality, selectedReinvestmentCop, desiredCapitalIncreaseCop, clientRequestId, adminManual } = params;
     const user = this.getUserById(userId);
     if (!user) throw new Error('Usuario no encontrado.');
 
@@ -4296,6 +4297,7 @@ class DataStore {
     // 2. Intentar llamada mediante Cloud Function HTTPS Callable de Servidor (Obligatorio)
     try {
       const resp = await firestoreService.submitReinvestmentRequestCallable({
+        ...(adminManual ? { targetInvestorUid: userId } : {}),
         modality,
         sourceCycleId,
         selectedReinvestmentCop,
@@ -4305,7 +4307,7 @@ class DataStore {
 
       if (resp && resp.reinvestment) {
         const created = resp.reinvestment;
-        this.reinvestments.unshift(created);
+        this.reinvestments = [created, ...this.reinvestments.filter((r) => r.id !== created.id)];
         this.knownReinvestmentIds.add(created.id);
         this.notify();
         return created;

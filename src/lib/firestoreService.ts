@@ -833,6 +833,7 @@ export const firestoreService = {
   // --- SOLICITUDES (Reinversiones, Desembolsos, Inversiones) ---
   // ==========================================
   async submitReinvestmentRequestCallable(payload: {
+    targetInvestorUid?: string;
     modality: 'PROFIT_REINVESTMENT' | 'CAPITAL_INJECTION';
     sourceCycleId: string;
     selectedReinvestmentCop?: number;

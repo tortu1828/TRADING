@@ -5826,14 +5826,34 @@ exports.submitReinvestmentRequestCallable = onCall(
       );
     }
 
-    const authUid = request.auth.uid;
+    const actorUid = request.auth.uid;
     const {
       modality,
       sourceCycleId,
       selectedReinvestmentCop,
       desiredCapitalIncreaseCop,
       clientRequestId,
+      targetInvestorUid,
     } = request.data || {};
+
+    // Una solicitud manual utiliza la misma ranura canónica y las mismas
+    // reglas financieras que la solicitud del propio inversionista.
+    const isAdminManual = targetInvestorUid !== undefined;
+    let authUid = actorUid;
+    let actorName = null;
+    if (isAdminManual) {
+      const adminIdentity = await verifySuperAdminPrivileges(request);
+      if (typeof targetInvestorUid !== "string" || !targetInvestorUid.trim() ||
+          targetInvestorUid.includes("/") || targetInvestorUid.trim().length > 128) {
+        throw new HttpsError("invalid-argument", "Selecciona un inversionista válido.");
+      }
+      if (modality !== "PROFIT_REINVESTMENT") {
+        throw new HttpsError("invalid-argument", "La radicación manual de este módulo solo admite reinversión de ganancias.");
+      }
+      authUid = targetInvestorUid.trim();
+      actorName = adminIdentity.createdByName || "SuperAdmin";
+    }
+
 
     if (!sourceCycleId || typeof sourceCycleId !== "string" || !sourceCycleId.trim()) {
       throw new HttpsError("invalid-argument", "El parámetro sourceCycleId es obligatorio.");
@@ -6008,17 +6028,22 @@ exports.submitReinvestmentRequestCallable = onCall(
             `Ya tienes una solicitud PENDIENTE para el ciclo ${sourceCycleId}. Espera la resolución del administrador antes de radicar otra.`
           );
         }
-        if (existingData.status === "APPROVED") {
+        if (existingData.status === "APPROVED" || existingData.status === "PREAPPROVED") {
           throw new HttpsError(
             "failed-precondition",
             `Ya tienes una solicitud APROBADA para el ciclo ${sourceCycleId}. No es posible radicar una nueva solicitud.`
           );
         }
-        if (existingData.status === "APPLIED" || existingData.appliedAtCycleClosure === true) {
+        if (existingData.status === "APPLIED" || existingData.appliedAtCycleClosure === true ||
+            existingData.appliedAtCycleStart === true || existingData.profitAppliedAtCycleClosure === true) {
           throw new HttpsError(
             "failed-precondition",
             `Tu solicitud para el ciclo ${sourceCycleId} ya fue aplicada en el cierre. No se puede duplicar.`
           );
+        }
+
+        if (!["REJECTED", "NEEDS_REVIEW"].includes(existingData.status)) {
+          throw new HttpsError("failed-precondition", "Existe una solicitud previa que requiere revisión administrativa.");
         }
 
         // Si el estado es REJECTED o NEEDS_REVIEW: se permite presentar una nueva solicitud reutilizando la ranura canónica
@@ -6037,6 +6062,8 @@ exports.submitReinvestmentRequestCallable = onCall(
             reason: existingData.rejectionReason || (existingData.status === "NEEDS_REVIEW" ? "Devuelta para corrección" : "No especificado"),
             previousRequestVersion: previousVersion,
             previousStatus: existingData.status,
+            previousRequestOrigin: existingData.requestOrigin || "INVESTOR",
+            previousRequestedByUid: existingData.requestedByUid || existingData.userUid || authUid,
             previousModality: existingData.modality,
             previousCurrentCapitalSnapshotCop: existingData.currentCapitalSnapshotCop || 0,
             previousCycleProfitSnapshotCop: existingData.cycleProfitSnapshotCop || 0,
@@ -6119,6 +6146,9 @@ exports.submitReinvestmentRequestCallable = onCall(
         userCode: userData.userCode || "",
         userName: userData.fullName || "",
         userEmail: userData.email || "",
+        requestOrigin: isAdminManual ? "ADMIN_MANUAL" : "INVESTOR",
+        requestedByUid: actorUid,
+        requestedByName: actorName || userData.fullName || "",
         sourceCycleId: sourceCycleId.trim(),
         targetCycleId: targetCycleId,
         postClosureRequest: isPostClosureRequest,
@@ -6200,7 +6230,7 @@ exports.submitReinvestmentRequestCallable = onCall(
       title: modality === "PROFIT_REINVESTMENT" ? "Nueva Solicitud de Reinversión" : "Nueva Inyección de Capital",
       message: `${txResult.userData?.fullName || txResult.userData?.userCode || "Inversionista"} ha radicado una solicitud de ${
         modality === "PROFIT_REINVESTMENT" ? "reinversión de ganancias" : "inyección de capital"
-      } (versión ${currentReqVersion}) por aumento total de $${txResult.totalIncreaseCop.toLocaleString("es-CO")} COP.`,
+      } (versión ${currentReqVersion}) por aumento total de $${txResult.totalIncreaseCop.toLocaleString("es-CO")} COP.${isAdminManual ? " Radicada por la administración." : ""}`,
       actionUrl: "/admin/reinvestments",
       payload: {
         reinvestmentId: deterministicDocId,

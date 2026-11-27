@@ -336,7 +336,10 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
     (selectedCycleId === activeCycle?.cycleId && selectedCycleObj?.operationalStatus === 'STARTED' && selectedCycleObj?.status !== 'CLOSED') ||
     (isCloseToStartCase && selectedCycleObj?.status === 'CLOSED' &&
       selectedCycleObj?.nextCycleId === preparingCycleId &&
-      dataStore.getCycleById(preparingCycleId || '')?.operationalStatus === 'PREPARING');
+      dataStore.getCycleById(preparingCycleId || '')?.operationalStatus === 'PREPARING' &&
+      dataStore.getCycleById(preparingCycleId || '')?.status === 'OPEN' &&
+      dataStore.getCycleById(preparingCycleId || '')?.isStarting !== true &&
+      dataStore.getCycleById(preparingCycleId || '')?.preparationNeedsReview !== true);
 
   // Solo presentación: la lógica interna continúa usando cycleId.
   const getCycleDisplayName = (cycleId?: string | null) => {
@@ -1236,6 +1239,11 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
               </div>
             </div>
 
+            {selectedCycleObj?.status === 'CLOSED' && canSubmitForSelectedCycle && !isCycleClosing && (
+              <div className="p-3 rounded-xl border border-emerald-500/30 bg-emerald-950/30 text-xs text-emerald-200">
+                Puedes radicar la reinversión de tus ganancias definitivas hasta que se inicie el siguiente ciclo. La solicitud queda sujeta a validación administrativa de fondos; no implica un pago ni un aumento inmediato de capital.
+              </div>
+            )}
             {/* Financial Overview Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono">
               <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800/80">

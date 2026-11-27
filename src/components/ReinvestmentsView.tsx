@@ -93,6 +93,70 @@ export const ReinvestmentsView: React.FC = () => {
 
   const reinvestments = dataStore.getReinvestments();
 
+  // Radicación manual: se consulta el mismo resultado contable que usa
+  // el portal del inversionista. El servidor recalcula todo al radicar.
+  const canRegisterManually = currentUser?.role === 'ADMIN' || isSuperAdmin;
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualInvestorId, setManualInvestorId] = useState('');
+  const [manualMillions, setManualMillions] = useState('1');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState('');
+  const manualConfig = dataStore.getConfig();
+  const manualTarget = dataStore.getCycleById(manualConfig.preparingCycleId || '');
+  const manualSource = dataStore.getCycleById(manualTarget?.previousCycleId || '');
+  const manualWindowOpen = Boolean(manualTarget && manualSource &&
+    manualSource.nextCycleId === manualTarget.cycleId && !manualSource.isClosing &&
+    manualTarget.status === 'OPEN' && manualTarget.operationalStatus === 'PREPARING' &&
+    !manualTarget.isStarting && !manualTarget.preparationNeedsReview &&
+    ((manualSource.status === 'CLOSED' && !manualConfig.operationalCycleId &&
+      Number(manualSource.closureVersion) > 0 &&
+      Number(manualTarget.sourceClosureVersion) === Number(manualSource.closureVersion)) ||
+      (['OPEN', 'REOPENED'].includes(manualSource.status) &&
+       manualSource.operationalStatus === 'STARTED' &&
+       manualConfig.operationalCycleId === manualSource.cycleId)));
+  const manualInvestors = manualSource ? dataStore.getActiveUsers().filter((u) => {
+    const r = dataStore.getUserResultForUser(u.id, manualSource.cycleId);
+    return Boolean(r && (manualSource.status !== 'CLOSED' || r.isCycleClosed) &&
+      Number(r.userProfitCop) >= 1_000_000 && !reinvestments.some((req) =>
+        req.sourceCycleId === manualSource.cycleId && (req.userId === u.id || req.userUid === u.id ||
+          req.userUid === u.uid || req.userCode === u.userCode) &&
+        (!['REJECTED', 'NEEDS_REVIEW'].includes(req.status) || req.appliedAtCycleClosure ||
+          req.appliedAtCycleStart || req.profitAppliedAtCycleClosure)));
+  }).sort((a, b) => a.fullName.localeCompare(b.fullName, 'es')) : [];
+  const manualInvestor = manualInvestors.find((u) => u.id === manualInvestorId);
+  const manualResult = manualInvestor && manualSource ?
+    dataStore.getUserResultForUser(manualInvestor.id, manualSource.cycleId) : undefined;
+  const manualMax = Math.floor(Math.max(0, Number(manualResult?.userProfitCop || 0)) / 1_000_000);
+  const manualAmount = Number(manualMillions) * 1_000_000;
+  const manualValid = manualWindowOpen && Boolean(manualInvestor) &&
+    Number.isInteger(Number(manualMillions)) && Number(manualMillions) >= 1 && Number(manualMillions) <= manualMax;
+
+  const handleManualSubmit = async () => {
+    if (manualBusy || !canRegisterManually || !manualValid || !manualInvestor || !manualSource) return;
+    if (!window.confirm(`¿Radicar ${formatCOP(manualAmount)} de ganancias para ${manualInvestor.fullName}? La solicitud quedará pendiente de aprobación; no modifica el capital actual.`)) return;
+    setManualError('');
+    setManualBusy(true);
+    try {
+      await dataStore.submitReinvestmentRequest({
+        userId: manualInvestor.id,
+        sourceCycleId: manualSource.cycleId,
+        modality: 'PROFIT_REINVESTMENT',
+        selectedReinvestmentCop: manualAmount,
+        adminManual: true,
+      });
+      setManualOpen(false);
+      setManualInvestorId('');
+      setManualMillions('1');
+      setFilterStatus('PENDING');
+      setSearchTerm('');
+      setStatusMessage({ type: 'success', text: `Reinversión de ${manualInvestor.fullName} radicada manualmente. Pendiente de aprobación.` });
+    } catch (err) {
+      setManualError(err instanceof Error ? err.message : 'No fue posible radicar la solicitud.');
+    } finally {
+      setManualBusy(false);
+    }
+  };
+
   // ADMIN_REINVESTMENT_FINANCIAL_SUMMARY
   // Los valores mostrados aqui provienen exclusivamente de los snapshots
   // financieros almacenados en la solicitud por el backend.
@@ -157,6 +221,7 @@ export const ReinvestmentsView: React.FC = () => {
 
             <p className="text-xs font-semibold text-slate-300">
               Valores congelados al momento de la solicitud
+              {req.requestOrigin === 'ADMIN_MANUAL' && ` · Radicada por ${req.requestedByName || 'Administración'}`}
             </p>
           </div>
 
@@ -675,6 +740,47 @@ export const ReinvestmentsView: React.FC = () => {
       {/* Main Tab: Reinvestments */}
       {activeSubTab === 'reinvest' && (
         <div className="space-y-4">
+          {canRegisterManually && (
+            <div className="p-4 rounded-2xl bg-slate-900 border border-emerald-500/30 space-y-3">
+              <div className="flex flex-wrap gap-3 items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100">Radicación manual de reinversión</h3>
+                  <p className="text-xs text-slate-400 mt-1">Registra una solicitud de ganancias en nombre de un inversionista. Conserva la aprobación habitual.</p>
+                  <p className="text-xs mt-1 text-emerald-300">{manualWindowOpen ? `${manualSource?.name} → ${manualTarget?.name}` : 'No hay una ventana de solicitudes disponible. Verifica el ciclo sucesor en preparación.'}</p>
+                </div>
+                <button type="button" disabled={(!manualOpen && !manualWindowOpen) || manualBusy} onClick={() => { setManualOpen(!manualOpen); setManualError(''); }} className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed">
+                  {manualOpen ? 'Cerrar formulario' : 'Radicar reinversión manual'}
+                </button>
+              </div>
+              {manualOpen && (
+                <div className="border-t border-slate-700 pt-3 space-y-3">
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <label className="text-xs text-slate-300 space-y-1">
+                      <span className="block">Inversionista elegible</span>
+                      <select value={manualInvestorId} disabled={manualBusy || !manualWindowOpen} onChange={e => { setManualInvestorId(e.target.value); setManualMillions('1'); setManualError(''); }} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100">
+                        <option value="">Selecciona un inversionista</option>
+                        {manualInvestors.map(u => <option key={u.id} value={u.id}>{u.userCode} · {u.fullName}</option>)}
+                      </select>
+                    </label>
+                    <label className="text-xs text-slate-300 space-y-1">
+                      <span className="block">Monto a reinvertir (millones COP)</span>
+                      <input type="number" min={1} max={manualMax || 1} step={1} value={manualMillions} disabled={!manualInvestor || manualBusy} onChange={e => setManualMillions(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-slate-100" />
+                    </label>
+                  </div>
+                  {manualInvestor && manualResult && (
+                    <div className="grid gap-2 sm:grid-cols-3 text-xs bg-slate-950 rounded-lg p-3">
+                      <div><span className="text-slate-400 block">Ganancia del ciclo</span><strong className="text-slate-100">{formatCOP(manualResult.userProfitCop)}</strong></div>
+                      <div><span className="text-slate-400 block">Máximo reinvertible</span><strong className="text-teal-300">{formatCOP(manualMax * 1_000_000)}</strong></div>
+                      <div><span className="text-slate-400 block">Capital proyectado</span><strong className="text-emerald-300">{manualValid ? formatCOP(manualInvestor.currentCapital + manualAmount) : '—'}</strong></div>
+                    </div>
+                  )}
+                  <p className="text-xs text-amber-200">La radicación no certifica un desembolso ni cambia el saldo. Antes de aprobar, verifica que el monto realmente esté disponible y no se haya pagado o comprometido.</p>
+                  {manualError && <p role="alert" className="text-xs text-rose-300">{manualError}</p>}
+                  <button type="button" disabled={!manualValid || manualBusy} onClick={handleManualSubmit} className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed">{manualBusy ? 'Radicando...' : 'Confirmar y radicar solicitud manual'}</button>
+                </div>
+              )}
+            </div>
+          )}
           {/* Top Filter Chips Bar */}
           <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-4">
             {/* Filter Tabs */}

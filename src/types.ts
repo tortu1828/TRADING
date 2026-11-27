@@ -441,6 +441,9 @@ export interface ReinvestmentRequest {
   sourceCycleId: string;
   targetCycleId?: string;
   postClosureRequest?: boolean;
+  requestOrigin?: 'ADMIN_MANUAL' | 'INVESTOR';
+  requestedByUid?: string;
+  requestedByName?: string;
   sourceClosureVersion?: number | null;
   profitPayoutReviewedAt?: string | null;
   profitPayoutReviewedByUid?: string | null;
