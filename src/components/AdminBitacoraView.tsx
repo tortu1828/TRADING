@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Activity,
   Layers,
@@ -34,7 +34,7 @@ import {
   Edit,
   FolderOpen,
 } from 'lucide-react';
-import { BitacoraCategory, CategoryGroupInfo, MonthlyCycle, UserProfile } from '../types';
+import { BitacoraCategory, CategoryGroupInfo, DailyGroupOperation, MonthlyCycle, UserProfile } from '../types';
 import { dataStore } from '../lib/dataStore';
 import {
   formatCOP,
@@ -64,6 +64,12 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [notifyingKey, setNotifyingKey] = useState<string | null>(null);
+  const [tradeToVoid, setTradeToVoid] = useState<DailyGroupOperation | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidError, setVoidError] = useState<string | null>(null);
+  const [voidLoading, setVoidLoading] = useState(false);
+  const voidInFlight = useRef(false);
+
 
   // Modal para aperturar un nuevo grupo de capital manual
   const [showNewGroupModal, setShowNewGroupModal] = useState<boolean>(false);
@@ -172,6 +178,45 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
     return 0;
   };
   const hasOperationalCycle = !!config.operationalCycleId;
+  const canVoidTrades = isSuperAdmin && currentCycle.status === 'OPEN' &&
+    currentCycle.operationalStatus === 'STARTED' && config.operationalCycleId === currentCycle.cycleId &&
+    !currentCycle.isClosing && !currentCycle.isStarting && !currentCycle.closedAt &&
+    !(Number(currentCycle.closureVersion || 0) > 0);
+
+  const openVoidTrade = (op: DailyGroupOperation) => {
+    if (!canVoidTrades || voidInFlight.current) return;
+    setVoidReason('');
+    setVoidError(null);
+    setTradeToVoid(op);
+  };
+  const confirmVoidTrade = async () => {
+    if (!tradeToVoid || voidInFlight.current) return;
+    if (!canVoidTrades || tradeToVoid.cycleId !== currentCycle.cycleId) {
+      setVoidError('El ciclo ya no está habilitado para anulaciones.');
+      return;
+    }
+    if (voidReason.trim().length < 3) {
+      setVoidError('Indica el motivo de la anulación (mínimo 3 caracteres).');
+      return;
+    }
+    voidInFlight.current = true;
+    setVoidLoading(true);
+    setVoidError(null);
+    setErrorToast(null);
+    setSuccessToast(null);
+    try {
+      const response = await dataStore.voidDailyOperationAsync(tradeToVoid.id, tradeToVoid.cycleId, voidReason.trim());
+      setTradeToVoid(null);
+      setSuccessToast(response.message);
+      setTimeout(() => setSuccessToast(null), 6500);
+    } catch (err: any) {
+      setVoidError(err?.message || 'No se confirmó la anulación. Revisa el estado del trade antes de reintentar.');
+    } finally {
+      voidInFlight.current = false;
+      setVoidLoading(false);
+    }
+  };
+
 
   // Get categorized groups
   const groupsByCategory = dataStore.getCategoryGroups(currentCycle.cycleId);
@@ -180,6 +225,11 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
   const blackGroups = groupsByCategory.NEGRA || [];
 
   const allGroups: CategoryGroupInfo[] = [...blueGroups, ...greenGroups, ...blackGroups];
+  // Los trades de un capital anterior no siempre tienen tarjeta de grupo actual.
+  const currentGroupKeys = new Set(allGroups.map(g => `${g.category}_${g.groupCapitalCop}`));
+  const previousGroupTrades = dataStore.getDailyOperations(currentCycle.cycleId)
+    .filter(op => !currentGroupKeys.has(`${op.category}_${op.groupCapitalCop}`));
+
 
   // Operaciones pendientes del ciclo completo.
   // IMPORTANTE: no se filtran por los grupos vigentes porque un usuario puede
@@ -1578,6 +1628,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                                 <th className="py-2 px-3">Equivalente COP</th>
                                 <th className="py-2 px-3">Notas / Detalle</th>
                                 <th className="py-2 px-3 text-right">Registrado Por</th>
+                                {canVoidTrades && <th className="py-2 px-3 text-right">Acción</th>}
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/60 font-mono">
@@ -1596,6 +1647,16 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                                   <td className="py-2 px-3 text-right text-slate-400 font-sans text-[11px]">
                                     {op.createdBy || 'Administrador'}
                                   </td>
+                                  {canVoidTrades && (
+                                    <td className="py-2 px-3 text-right">
+                                      <button type="button" onClick={() => openVoidTrade(op)}
+                                        disabled={voidLoading || !['ACTIVE', 'CONSOLIDATED'].includes(op.status || '')}
+                                        title="Anular trade" aria-label={`Anular trade del ${op.date} por ${formatUSD(op.amountUsd)}`}
+                                        className="inline-flex items-center justify-center rounded-lg border border-red-500/30 bg-red-950/30 p-2 text-red-400 hover:bg-red-950 hover:text-red-300 disabled:opacity-40 disabled:cursor-not-allowed">
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    </td>
+                                  )}
                                 </tr>
                               ))}
                             </tbody>
@@ -1608,6 +1669,53 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Trades sin tarjeta vigente, por ejemplo tras un ajuste de capital. */}
+      {canVoidTrades && previousGroupTrades.length > 0 && (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900 p-4 space-y-3">
+          <h3 className="font-bold text-slate-100">Trades de grupos anteriores del ciclo activo</h3>
+          <p className="text-xs text-slate-400">Operaciones cuyo grupo de capital ya no tiene una tarjeta vigente.</p>
+          <div className="overflow-x-auto"><table className="w-full text-xs text-left">
+            <thead className="text-slate-400 border-b border-slate-700"><tr>
+              <th className="p-2">Fecha</th><th className="p-2">Bitácora / Capital</th><th className="p-2">USD</th><th className="p-2">Detalle</th><th className="p-2 text-right">Acción</th>
+            </tr></thead>
+            <tbody className="divide-y divide-slate-800">{previousGroupTrades.map(op => (
+              <tr key={op.id}>
+                <td className="p-2">{op.date}</td><td className="p-2">{op.category} · {formatCOP(op.groupCapitalCop)}</td>
+                <td className="p-2 font-mono">{formatUSD(op.amountUsd)}</td><td className="p-2">{op.notes || 'Trade'}</td>
+                <td className="p-2 text-right"><button type="button" onClick={() => openVoidTrade(op)} disabled={voidLoading || !['ACTIVE', 'CONSOLIDATED'].includes(op.status || '')}
+                  className="inline-flex rounded-lg p-2 border border-red-500/30 text-red-400 hover:bg-red-950 disabled:opacity-40" aria-label={`Anular trade ${op.date}`} title="Anular trade"><Trash2 className="h-4 w-4" /></button></td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+        </section>
+      )}
+
+      {tradeToVoid && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="void-trade-title">
+          <div className="w-full max-w-lg rounded-2xl border border-red-500/30 bg-slate-900 p-5 sm:p-6 shadow-2xl max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center gap-3">
+              <Trash2 className="h-6 w-6 text-red-400 shrink-0" />
+              <div><h3 id="void-trade-title" className="text-lg font-bold text-slate-100">Anular TRADE</h3><p className="text-xs text-slate-400">Esta acción retira la operación de los resultados del ciclo.</p></div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-sm space-y-1">
+              <p className="text-slate-300">{tradeToVoid.date} · {tradeToVoid.category} · {formatCOP(tradeToVoid.groupCapitalCop)}</p>
+              <p className="font-mono font-bold text-blue-300">{formatUSD(tradeToVoid.amountUsd)} · {formatCOP(resolveOperationGrossCop(tradeToVoid))}</p>
+              <p className="text-xs text-slate-400 break-words">{tradeToVoid.notes || 'Operación de trading regular'}</p>
+            </div>
+            <p className="text-xs leading-relaxed text-amber-200">Se recalcularán los resultados y se conservará el registro original en la auditoría. Las solicitudes de reinversión afectadas requerirán revisión. Si ya se notificó el trade, deberás comunicar la corrección.</p>
+            <label className="block text-xs font-bold text-slate-300" htmlFor="void-trade-reason">Motivo obligatorio</label>
+            <textarea id="void-trade-reason" value={voidReason} onChange={e => setVoidReason(e.target.value)} maxLength={500} rows={3} disabled={voidLoading}
+              placeholder="Ej.: registro duplicado o valor incorrecto" className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm text-slate-100" />
+            {voidError && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-950/40 p-3 text-xs text-red-200 break-words">{voidError}</p>}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" disabled={voidLoading} onClick={() => setTradeToVoid(null)} className="rounded-xl border border-slate-700 px-4 py-2 text-sm text-slate-200 disabled:opacity-50">Cancelar</button>
+              <button type="button" disabled={!canVoidTrades || voidLoading || voidReason.trim().length < 3} onClick={confirmVoidTrade}
+                className="rounded-xl bg-red-700 hover:bg-red-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50 disabled:cursor-not-allowed">{voidLoading ? 'Anulando...' : 'Confirmar anulación'}</button>
+            </div>
+          </div>
         </div>
       )}
 

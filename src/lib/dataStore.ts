@@ -1790,65 +1790,27 @@ class DataStore {
     throw new Error('Usa addDailyOperationAsync para asegurar la persistencia atómica en el servidor.');
   }
 
+  /** Ruta legacy: se conserva la firma para no romper consumidores antiguos. */
   public deleteDailyOperation(
-    operationId: string,
-    adminUid: string = 'admin_root_uid',
-    adminName: string = 'Administrador Principal'
+    _operationId: string,
+    _adminUid: string = 'admin_root_uid',
+    _adminName: string = 'Administrador Principal'
   ): { success: boolean; totalUsd: number; message: string } {
-    const opIndex = this.dailyOperations.findIndex((op) => op.id === operationId);
-    if (opIndex < 0) {
-      throw new Error('Operación diaria no encontrada.');
+    throw new Error('Usa la anulación individual con motivo desde Bitácoras. No se permite borrar trades desde el cliente.');
+  }
+
+  public async voidDailyOperationAsync(operationId: string, cycleId: string, reason: string) {
+    const cycle = this.getCycleById(cycleId);
+    if (!cycle || this.config.operationalCycleId !== cycleId || cycle.status !== 'OPEN' ||
+        cycle.operationalStatus !== 'STARTED' || cycle.isClosing || cycle.isStarting || cycle.closedAt ||
+        Number(cycle.closureVersion || 0) > 0) {
+      throw new Error('Solo se pueden anular trades del ciclo operativo activo, abierto y no liquidado.');
     }
-
-    const op = this.dailyOperations[opIndex];
-    const cycle = this.getCycleById(op.cycleId);
-    if (!cycle || cycle.status === 'CLOSED') {
-      throw new Error('No se pueden eliminar operaciones de un ciclo cerrado.');
-    }
-
-    this.dailyOperations.splice(opIndex, 1);
-    firestoreService.deleteDailyOperation(operationId).catch((e) => console.warn('Error deleting op from Firestore:', e));
-
-    // Recalcular total acumulado
-    const remainingOps = this.getDailyOperations(op.cycleId, op.category, op.groupCapitalCop);
-    const totalUsdAccumulated = remainingOps.reduce((sum, o) => sum + o.amountUsd, 0);
-
-    if (totalUsdAccumulated > 0) {
-      this.calculateGroup(op.cycleId, op.category, op.groupCapitalCop, totalUsdAccumulated, adminUid, adminName, true);
-    } else {
-      // Si no quedan operaciones, eliminar el cálculo del grupo y resultados de usuarios
-      const calcId = `${op.cycleId}_${op.category}_${op.groupCapitalCop}`;
-      const groupCalcIndex = this.groupCalculations.findIndex((g) => g.id === calcId);
-      if (groupCalcIndex >= 0) {
-        this.groupCalculations.splice(groupCalcIndex, 1);
-      }
-      this.userResults = this.userResults.filter(
-        (r) => !(r.cycleId === op.cycleId && r.cycleCategory === op.category && r.groupCapitalCop === op.groupCapitalCop)
-      );
-      this.recalculateCycleMetrics();
-    }
-
-    this.addAuditLog({
-      action: 'DAILY_OPERATION_DELETED',
-      performedBy: adminUid,
-      performedByName: adminName,
-      cycleId: op.cycleId,
-      targetEntity: operationId,
-      details: {
-        category: op.category,
-        groupCapitalCop: op.groupCapitalCop,
-        deletedAmountUsd: op.amountUsd,
-        newTotalUsdAccumulated: totalUsdAccumulated,
-      },
-    });
-
-    this.notify();
-
-    return {
-      success: true,
-      totalUsd: totalUsdAccumulated,
-      message: `Operación eliminada. Nuevo total acumulado: $${totalUsdAccumulated} USD.`,
-    };
+    // No modificar arreglos locales: la transacción del servidor es la única
+    // autoridad. Los listeners actualizan operaciones, resultados y solicitudes.
+    const response = await firestoreService.voidDailyOperation(operationId, cycleId, reason);
+    if (!response.success) throw new Error('No se confirmó la anulación del trade.');
+    return response;
   }
 
   public updateDailyOperation(

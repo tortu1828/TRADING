@@ -648,6 +648,23 @@ export const firestoreService = {
     }
   },
 
+  /** Anulación autoritativa de un único trade; nunca usa escritura directa. */
+  async voidDailyOperation(operationId: string, cycleId: string, reason: string): Promise<{
+    success: boolean;
+    alreadyVoided?: boolean;
+    operationId: string;
+    affectedUsersCount?: number;
+    affectedReinvestmentsCount?: number;
+    message: string;
+  }> {
+    const callable = httpsCallable<
+      { action: 'VOID'; operationId: string; cycleId: string; reason: string },
+      { success: boolean; alreadyVoided?: boolean; operationId: string; affectedUsersCount?: number; affectedReinvestmentsCount?: number; message: string }
+    >(functions, 'adminExecuteDailyOperation');
+    const response = await callable({ action: 'VOID', operationId, cycleId, reason });
+    return response.data;
+  },
+
   /**
    * Ruta legacy deshabilitada.
    */

@@ -128,6 +128,233 @@ function calculateUserFinancialResult({ totalUsdOperated, trm, userPercentage, a
 }
 
 /**
+ * Anulación financiera: retira el documento operativo y conserva el original
+ * íntegro en auditLogs. No utiliza la TRM del momento de anulación.
+ * Todos los cambios se realizan en una sola transacción de Firestore.
+ */
+async function voidActiveCycleTrade(data, actor) {
+  const operationId = typeof data.operationId === "string" ? data.operationId.trim() : "";
+  const cycleId = typeof data.cycleId === "string" ? data.cycleId.trim() : "";
+  const reason = typeof data.reason === "string" ? data.reason.trim() : "";
+  const validId = (id) => id.length > 0 && id.length <= 300 && !id.includes("/") && id !== "." && id !== "..";
+  if (!validId(operationId) || !validId(cycleId) || reason.length < 3 || reason.length > 500) {
+    throw new HttpsError("invalid-argument", "Identificador de trade/ciclo o motivo inválido (3 a 500 caracteres).");
+  }
+  const fail = (message) => { throw new HttpsError("failed-precondition", message); };
+  const num = (value, label) => {
+    if (typeof value !== "number" || !Number.isFinite(value)) fail(`TRADE_RECONCILIATION_REQUIRED: ${label} no es un número válido.`);
+    return value;
+  };
+  const close = (a, b, tolerance = 0.00001) => Math.abs(a - b) <= tolerance;
+  const gross = (op) => {
+    if (typeof op.grossCop === "number" && Number.isFinite(op.grossCop)) return op.grossCop;
+    if (typeof op.trmUsed === "number" && op.trmUsed > 0 && Number.isFinite(op.trmUsed)) return num(op.amountUsd, "USD") * op.trmUsed;
+    fail("TRADE_RECONCILIATION_REQUIRED: falta la TRM histórica de una operación.");
+  };
+  const opRef = db.collection("dailyOperations").doc(operationId);
+  const auditRef = db.collection("auditLogs").doc(`trade_void_${computeSha256(operationId)}`);
+  const cycleRef = db.collection("monthlyCycles").doc(cycleId);
+  const configRef = db.collection("settings").doc("global_config");
+  const summaryRef = db.collection("cycleFinancialSummaries").doc(cycleId);
+  return db.runTransaction(async (tx) => {
+    const auditSnap = await tx.get(auditRef);
+    if (auditSnap.exists) {
+      const a = auditSnap.data();
+      if (a.cycleId !== cycleId || a.targetEntity !== operationId || a.action !== "DAILY_OPERATION_DELETED") fail("Conflicto de auditoría de trade.");
+      return { success: true, alreadyVoided: true, operationId, message: "El trade ya fue anulado. No se descontó nuevamente." };
+    }
+    const opSnap = await tx.get(opRef);
+    const cycleSnap = await tx.get(cycleRef);
+    const configSnap = await tx.get(configRef);
+    if (!opSnap.exists) throw new HttpsError("not-found", "El trade no existe.");
+    const op = opSnap.data();
+    const cycle = cycleSnap.exists ? cycleSnap.data() : {};
+    const config = configSnap.exists ? configSnap.data() : {};
+    if (op.cycleId !== cycleId || config.operationalCycleId !== cycleId ||
+        cycle.status !== "OPEN" || cycle.operationalStatus !== "STARTED" ||
+        cycle.isClosing === true || cycle.isStarting === true || Number(cycle.closureVersion || 0) > 0 || cycle.closedAt) {
+      fail("Solo se pueden anular trades del ciclo operativo activo, abierto y nunca liquidado, fuera de procesos de cierre.");
+    }
+    if (!["ACTIVE", "CONSOLIDATED"].includes(op.status)) fail("Estado de trade no compatible con anulación.");
+    const opsSnap = await tx.get(db.collection("dailyOperations").where("cycleId", "==", cycleId));
+    const resultsSnap = await tx.get(db.collection("cycleUserResults").where("cycleId", "==", cycleId));
+    const groupsSnap = await tx.get(db.collection("cycleGroupCalculations").where("cycleId", "==", cycleId));
+    const requestsSnap = await tx.get(db.collection("reinvestments").where("sourceCycleId", "==", cycleId));
+    const payoutsSnap = await tx.get(db.collection("disbursements").where("sourceCycleId", "==", cycleId));
+    const summarySnap = await tx.get(summaryRef);
+    if (!summarySnap.exists || summarySnap.data().isCycleClosed === true) fail("No existe un resumen operativo válido para este ciclo.");
+    const results = new Map();
+    for (const doc of resultsSnap.docs) {
+      const r = doc.data();
+      const uid = r.userUid || r.userId;
+      if (typeof uid !== "string" || !uid || results.has(uid)) fail("TRADE_RECONCILIATION_REQUIRED: identidad de resultado ausente o duplicada.");
+      results.set(uid, { doc, r });
+    }
+    const operations = opsSnap.docs.map(d => ({ id: d.id, op: d.data() }));
+    if (!operations.some(x => x.id === operationId)) fail("No se pudo localizar el trade en el ciclo.");
+    const recipients = (o) => {
+      if (!Array.isArray(o.authorizedUids) || !o.authorizedUids.length ||
+          o.authorizedUids.some(uid => typeof uid !== "string" || !results.has(uid)) ||
+          new Set(o.authorizedUids).size !== o.authorizedUids.length || o.isPublicToActiveUsers === true) {
+        fail("TRADE_RECONCILIATION_REQUIRED: destinatarios históricos no verificables. No se modificó ningún registro.");
+      }
+      return o.authorizedUids;
+    };
+    const affected = new Set(recipients(op));
+    const perUser = new Map([...affected].map(uid => [uid, { usd: 0, cop: 0 }]));
+    for (const item of operations) {
+      if (!["ACTIVE", "CONSOLIDATED"].includes(item.op.status)) fail("TRADE_RECONCILIATION_REQUIRED: estado histórico no reconocido.");
+      const ids = recipients(item.op);
+      for (const uid of ids) if (affected.has(uid)) {
+        const total = perUser.get(uid);
+        total.usd += num(item.op.amountUsd, "USD histórico");
+        total.cop += gross(item.op);
+      }
+    }
+    const removedUsd = num(op.amountUsd, "USD del trade");
+    const removedCop = gross(op);
+    const now = new Date().toISOString();
+    const updates = new Map();
+    const split = (r) => {
+      let u = num(r.userPercentage, "porcentaje inversionista");
+      let a = num(r.adminPercentage, "porcentaje administrador");
+      if (u <= 1 && a <= 1) { u *= 100; a *= 100; }
+      if (u < 0 || a < 0 || !close(u + a, 100, 0.001)) fail("TRADE_RECONCILIATION_REQUIRED: porcentajes contractuales inválidos.");
+      return { u: u / 100, a: a / 100 };
+    };
+    for (const uid of affected) {
+      const { r } = results.get(uid);
+      if (r.isFrozen !== true || r.isCycleClosed === true) fail("Resultado individual no operativo.");
+      const totals = perUser.get(uid);
+      const previousUsd = num(r.totalUsdOperated, "USD acumulado");
+      const previousGross = num(r.totalGrossCop, "COP acumulado");
+      const { u, a } = split(r);
+      if (!close(previousUsd, totals.usd) || !close(num(r.userProfitUsd, "ganancia USD"), previousUsd * u) ||
+          !close(num(r.adminCommissionUsd, "comisión USD"), previousUsd * a) ||
+          !close(num(r.userProfitCop, "ganancia COP"), previousGross * u, 0.51) ||
+          !close(num(r.adminCommissionCop, "comisión COP"), previousGross * a, 0.51)) {
+        fail("TRADE_RECONCILIATION_REQUIRED: los resultados acumulados no concilian con los trades y el contrato original.");
+      }
+      // Se admite el modelo incremental histórico y la revaloración completa ya
+      // registrada por adminUpdateCycleTrm. Nunca se consulta una TRM nueva.
+      const rate = Number(cycle.trmApplied);
+      const originalModel = close(previousGross, totals.cop, 0.0001);
+      const revaluedModel = Number.isFinite(rate) && rate > 0 && close(previousGross, totals.usd * rate, 0.0001);
+      if (!originalModel && !revaluedModel) fail("TRADE_RECONCILIATION_REQUIRED: valoración mixta o no verificable; requiere conciliación previa.");
+      if (originalModel && revaluedModel && !close(removedCop, removedUsd * rate, 0.0001)) fail("TRADE_RECONCILIATION_REQUIRED: valoración histórica ambigua.");
+      const remainingUsd = totals.usd - removedUsd;
+      const remainingGross = originalModel ? totals.cop - removedCop : remainingUsd * rate;
+      const usd = close(remainingUsd, 0) ? 0 : remainingUsd;
+      const cop = close(remainingGross, 0) ? 0 : remainingGross;
+      const rounded = !originalModel;
+      updates.set(uid, {
+        totalUsdOperated: usd, totalGrossCop: cop,
+        userProfitCop: (rounded ? Math.round(cop * u) : cop * u) || 0,
+        adminCommissionCop: (rounded ? Math.round(cop * a) : cop * a) || 0,
+        userProfitUsd: usd * u || 0, adminCommissionUsd: usd * a || 0,
+        updatedAt: now, updatedBy: actor.createdByName,
+      });
+    }
+    // Un desembolso comprometido o una reinversión ya aplicada exige conciliación manual.
+    const affectedIdentity = (d) => {
+      const matches = [...affected].filter(uid => {
+        const r = results.get(uid).r;
+        return [d.userUid, d.userId].some(id => id && (id === uid || id === r.userId || id === r.userUid)) ||
+          Boolean(d.userCode && r.userCode && d.userCode === r.userCode);
+      });
+      if (matches.length > 1) fail("Identidad de solicitud o desembolso ambigua; requiere conciliación.");
+      return matches[0];
+    };
+    for (const doc of payoutsSnap.docs) {
+      const d = doc.data();
+      if (affectedIdentity(d) && d.status !== "REJECTED" && String(d.disbursementSource || "PROFIT").toUpperCase() === "PROFIT") fail("Existe un desembolso de ganancias asociado. Debe conciliarse antes de anular el trade.");
+    }
+    const reinvestmentUpdates = [];
+    for (const doc of requestsSnap.docs) {
+      const d = doc.data();
+      const uid = affectedIdentity(d);
+      if (!uid || d.status === "REJECTED") continue;
+      if (d.status === "APPLIED" || d.appliedAtCycleClosure === true || d.appliedAtCycleStart === true || d.profitAppliedAtCycleClosure === true) fail("Existe una reinversión ya aplicada. Debe conciliarse antes de anular el trade.");
+      if (d.cashReceivedConfirmed === true || Number(d.confirmedAmountCop || 0) > 0 || (Number(d.cashInjectionCop || 0) > 0 && d.externalFundingStatus === "CONFIRMED")) fail("Existe dinero externo ya confirmado en una solicitud afectada. Debe conciliarse antes de anular el trade.");
+      if (!["PENDING", "APPROVED", "PREAPPROVED", "NEEDS_REVIEW"].includes(d.status)) fail("Estado de reinversión no conciliado.");
+      const profit = updates.get(uid).userProfitCop;
+      reinvestmentUpdates.push({ ref: doc.ref, fields: {
+        status: "NEEDS_REVIEW", reviewReason: `Trade ${operationId} anulado. Revisar ganancias y financiación antes de aprobar.`,
+        cycleProfitSnapshotCop: profit, availableProfitCop: Math.max(profit, 0),
+        reinvestableProfitCop: Math.floor(Math.max(profit, 0) / 1000000) * 1000000,
+        profitToDisburseCop: Math.max(profit - Number(d.profitAppliedCop || 0), 0), updatedAt: now,
+      }});
+    }
+    const sameGroup = o => o.category === op.category && Number(o.groupCapitalCop) === Number(op.groupCapitalCop);
+    const remaining = operations.filter(x => x.id !== operationId);
+    const groupOps = remaining.filter(x => sameGroup(x.op));
+    const activeGroupOps = groupOps.filter(x => x.op.status !== "CONSOLIDATED");
+    const groupDocs = groupsSnap.docs.filter(d => sameGroup(d.data()));
+    const groupCapital = num(op.groupCapitalCop, "capital nominal");
+    if (groupCapital <= 0) fail("Capital de grupo inválido.");
+    let groupUsd = 0, groupGross = 0, totalGroupCop = 0, groupUsersProfit = 0, groupAdminCommission = 0;
+    const groupUids = new Set();
+    for (const x of groupOps) {
+      const tradeGross = gross(x.op);
+      groupUsd += num(x.op.amountUsd, "USD de grupo");
+      groupGross += tradeGross;
+      for (const uid of recipients(x.op)) {
+        groupUids.add(uid);
+        const { u, a } = split(results.get(uid).r);
+        totalGroupCop += tradeGross;
+        groupUsersProfit += tradeGross * u;
+        groupAdminCommission += tradeGross * a;
+      }
+    }
+    const accumulatedUsd = activeGroupOps.reduce((sum, x) => sum + x.op.amountUsd, 0);
+    const accumulatedGrossCop = activeGroupOps.reduce((sum, x) => sum + gross(x.op), 0);
+    const groupFields = {
+      accumulatedUsd, accumulatedGrossCop, yieldPercentage: accumulatedGrossCop / groupCapital * 100,
+      totalUsdApplied: groupUsd, totalCopPerUser: groupGross, totalGroupCop,
+      totalUsersProfitCop: groupUsersProfit, totalAdminCommissionCop: groupAdminCommission,
+      usersCount: groupUids.size, userIds: [...groupUids], userUids: [...groupUids],
+      updatedAt: now, updatedBy: actor.createdByName,
+    };
+    const totals = { totalGrossUsd: 0, totalGrossCop: 0, totalUsersProfitCop: 0, totalAdminCommissionCop: 0 };
+    for (const [uid, { r }] of results) {
+      const current = updates.get(uid) || r;
+      totals.totalGrossUsd += num(current.totalUsdOperated, "USD del ciclo");
+      totals.totalGrossCop += num(current.totalGrossCop, "COP del ciclo");
+      totals.totalUsersProfitCop += num(current.userProfitCop, "ganancia del ciclo");
+      totals.totalAdminCommissionCop += num(current.adminCommissionCop, "comisión del ciclo");
+    }
+    const groupsWithTrades = new Set(remaining.map(x => `${x.op.category}_${x.op.groupCapitalCop}`)).size;
+    const remainingUsers = new Set(remaining.flatMap(x => x.op.authorizedUids));
+    const summaryFields = { ...totals, calculatedUsersCount: remainingUsers.size,
+      calculatedGroupsCount: groupsWithTrades, updatedAt: now };
+    const newGroupRef = db.collection("cycleGroupCalculations").doc(`calc_${cycleId}_${op.category}_${groupCapital}`);
+    const groupWriteCount = groupDocs.length || (groupOps.length ? 1 : 0);
+    if (updates.size + reinvestmentUpdates.length + groupWriteCount + 4 > 450) throw new HttpsError("resource-exhausted", "Demasiados registros para una anulación atómica. No se hicieron cambios.");
+    // All reads before writes. Audit is the durable tombstone and original snapshot.
+    tx.set(auditRef, {
+      id: auditRef.id, action: "DAILY_OPERATION_DELETED", performedBy: actor.authUid,
+      performedByUid: actor.authUid, performedByName: actor.createdByName,
+      cycleId, targetEntity: operationId, timestamp: now, reason,
+      details: { originalOperation: op, deletedAmountUsd: removedUsd, originalGrossCop: removedCop,
+        affectedUsersCount: affected.size, affectedReinvestmentsCount: reinvestmentUpdates.length,
+        wasConsolidated: op.status === "CONSOLIDATED", globalClosureId: op.globalClosureId || null },
+    });
+    tx.delete(opRef);
+    for (const [uid, fields] of updates) tx.update(results.get(uid).doc.ref, fields);
+    for (const d of groupDocs) {
+      if (!groupOps.length) tx.delete(d.ref);
+      else tx.update(d.ref, { ...groupFields, ...(Array.isArray(d.data().dailyOperations) ? { dailyOperations: groupOps.map(x => x.op) } : {}) });
+    }
+    if (!groupDocs.length && groupOps.length) tx.set(newGroupRef, { id: newGroupRef.id, cycleId, category: op.category, groupCapitalCop: groupCapital, ...groupFields });
+    for (const d of reinvestmentUpdates) tx.update(d.ref, d.fields);
+    tx.update(cycleRef, summaryFields);
+    tx.update(summaryRef, summaryFields);
+    return { success: true, operationId, affectedUsersCount: affected.size, affectedReinvestmentsCount: reinvestmentUpdates.length,
+      message: `Trade anulado. ${affected.size} resultado(s) recalculado(s); ${reinvestmentUpdates.length} solicitud(es) enviadas a revisión.` };
+  });
+}
+
+/**
  * Cloud Function HTTPS Callable: Executar Operaciones Diarias con Validaciones de Servidor,
  * Idempotencia y Transacciones Atómicas (Fase 1).
  */
@@ -171,6 +398,16 @@ exports.adminExecuteDailyOperation = onCall(
     }
 
     const data = request.data || {};
+    if (data.action === "VOID") {
+      // No autorizar una anulación financiera solo por una dirección de correo no verificada.
+      const token = request.auth.token || {};
+      if (authUid !== "lpx4NLEEMkeh9EJFcG68oPMVdXF2" && token.role !== "admin" && token.superadmin !== true &&
+          !(userDocSnap.exists && userDocSnap.data().role === "ADMIN") && token.email_verified !== true) {
+        throw new HttpsError("permission-denied", "La anulación exige una identidad administrativa verificada.");
+      }
+      const createdByName = (userDocSnap.exists && (userDocSnap.data().fullName || userDocSnap.data().displayName)) || authEmail || "Administrador";
+      return voidActiveCycleTrade(data, { authUid, createdByName });
+    }
     const {
       action = "CREATE",
       operationIntentId,
@@ -339,6 +576,10 @@ exports.adminExecuteDailyOperation = onCall(
       // === FASE DE LECTURAS (READ PHASE) ===
       
       // 1. Lectura de Idempotencia dentro de la transacción
+      const voidedAuditSnap = await transaction.get(db.collection("auditLogs").doc(`trade_void_${computeSha256(operationIntentId)}`));
+      if (voidedAuditSnap.exists) {
+        throw new HttpsError("failed-precondition", "TRADE_VOIDED: La operación fue anulada y no puede recrearse con el mismo identificador.");
+      }
       const existingOpSnap = await transaction.get(opRef);
       if (existingOpSnap.exists) {
         const existingData = existingOpSnap.data();
@@ -364,6 +605,9 @@ exports.adminExecuteDailyOperation = onCall(
         throw new HttpsError("failed-precondition", `El ciclo especificado (${cycleId}) no existe.`);
       }
       const cycleData = cycleSnap.data();
+      if (cycleData.isClosing === true || cycleData.isStarting === true) {
+        throw new HttpsError("failed-precondition", "El ciclo está en proceso de cierre o inicio. No se pueden registrar operaciones.");
+      }
       if (cycleData.status !== "OPEN" && cycleData.status !== "REOPENED") {
         throw new HttpsError(
           "failed-precondition",
