@@ -267,7 +267,8 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
   ).sort((a, b) => allCycles.findIndex(c => c.cycleId === a.cycleId) - allCycles.findIndex(c => c.cycleId === b.cycleId));
   const isHistorical = currentCycle?.status === 'CLOSED';
   const historicalCapital = userResult ? (userResult.currentCycleCapitalCop ?? userResult.groupCapitalCop ?? userResult.cycleCapitalCop) : null;
-  const shownCapital = isHistorical ? historicalCapital : currentUser.currentCapital;
+  const hasStartedSelectedCycle = currentCycle?.operationalStatus === 'STARTED' && currentCycle?.cycleId === selectedCycleId;
+  const shownCapital = isHistorical || hasStartedSelectedCycle ? historicalCapital : currentUser.currentCapital;
 
   // User Reinvestments
   const userReinvestments = dataStore.getReinvestments().filter(
@@ -525,11 +526,12 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 flex items-center gap-2 flex-wrap">
-              <span>{isHistorical ? 'Capital operativo del ciclo:' : 'Capital actual:'}</span>
+              <span>{isHistorical || hasStartedSelectedCycle ? 'Capital operativo del ciclo:' : 'Capital vigente del perfil:'}</span>
               <strong className="text-slate-100 font-mono font-bold">
                 {shownCapital == null ? 'No disponible' : formatCOP(shownCapital)}
               </strong>
-              {isHistorical && <span className="text-xs text-slate-400">Capital actual del perfil: {formatCOP(currentUser.currentCapital)}</span>}
+              {(isHistorical || hasStartedSelectedCycle) && <span className="text-xs text-slate-400">Capital actual del perfil: {formatCOP(currentUser.currentCapital)}</span>}
+              {userResult && <span className="text-xs text-slate-400">Capital inicial del ciclo: {formatCOP(userResult.initialCycleCapitalCop ?? userResult.cycleCapitalCop)}</span>}
               <span className="text-slate-600">•</span>
               <span>Equivalente:</span>
               <strong className="text-blue-300 font-mono font-bold">
@@ -692,7 +694,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
       {/* ========================================================================= */}
       {currentTab === 'summary' && (() => {
         const targetCycleId = selectedCycleId || activeCycle?.cycleId || currentCycle?.cycleId || '';
-        const userCategory = (isHistorical ? userResult?.cycleCategory : currentUser.category) || (shownCapital != null ? getCategoryForCapital(shownCapital) : undefined) || 'AZUL';
+        const userCategory = ((isHistorical || hasStartedSelectedCycle) ? userResult?.cycleCategory : currentUser.category) || (shownCapital != null ? getCategoryForCapital(shownCapital) : undefined) || 'AZUL';
 
         // 1. Obtener de forma estricta ÚNICAMENTE las operaciones reales de este usuario (o de su grupo exacto)
         const userDailyOps = dataStore.getDailyOperationsForUser(currentUser, targetCycleId);
@@ -920,6 +922,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                         <thead className="bg-slate-900 text-slate-400 text-[10px] uppercase font-mono border-b border-slate-800">
                           <tr>
                             <th className="py-2.5 px-3"># / Fecha</th>
+                            <th className="py-2.5 px-3">Capital / bitácora original</th>
                             <th className="py-2.5 px-3">Operación (USD)</th>
                             <th className="py-2.5 px-3">Equivalente (COP)</th>
                             <th className="py-2.5 px-3">{isHistorical ? 'Liquidación individual' : `Tu Ganancia Neta (${currentUser.userPercentage || 75}%)`}</th>
@@ -939,6 +942,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                                   <span className="text-slate-500 mr-1.5">{idx + 1}.</span>
                                   {op.date}
                                 </td>
+                                <td className="py-2 px-3 text-slate-300">{op.groupCapitalCop != null ? formatCOP(op.groupCapitalCop) : 'No disponible'}<span className="block text-[10px] text-slate-400">{op.category}{shownCapital != null && Number(op.groupCapitalCop) !== Number(shownCapital) ? ' · Grupo distinto' : ''}</span></td>
                                 <td className="py-2 px-3 font-bold text-emerald-400">
                                   {formatUSD(op.amountUsd)}
                                 </td>
@@ -1127,6 +1131,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                         <span>Operado: {formatUSD(r.totalUsdOperated)}</span>
                         <span>TRM: {formatTRM(r.trmUsed)}</span>
                       </div>
+                      <div className="text-[11px] text-slate-400">Capital inicial: {formatCOP(r.initialCycleCapitalCop ?? r.cycleCapitalCop)} · Al cierre: {formatCOP(r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop)}</div>
                       <div className="flex items-center justify-between text-[11px] text-slate-500">
                         <span>Equivalente: {formatUSD(r.userProfitUsd)} USD</span>
                         <span className="text-emerald-400 font-mono text-[10px]">✓ Liquidado</span>
@@ -1141,6 +1146,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                     <thead>
                       <tr className="border-b border-slate-800 text-slate-400 font-semibold uppercase tracking-wider text-[11px]">
                         <th className="pb-3 px-3">Ciclo</th>
+                        <th className="pb-3 px-3">Capital inicial / al cierre</th>
                         <th className="pb-3 px-3">Operado USD</th>
                         <th className="pb-3 px-3">TRM Aplicada</th>
                         <th className="pb-3 px-3">Ganancia COP</th>
@@ -1152,6 +1158,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                       {allUserHistoricalResults.map((r) => (
                         <tr key={r.id} className="hover:bg-slate-950/40 transition">
                           <td className="py-3 px-3 font-bold text-slate-200">{getCycleDisplayName(r.cycleId)}</td>
+                          <td className="py-3 px-3 text-slate-300">{formatCOP(r.initialCycleCapitalCop ?? r.cycleCapitalCop)}<span className="block text-slate-400">{formatCOP(r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop)}</span></td>
                           <td className="py-3 px-3 text-slate-300">{formatUSD(r.totalUsdOperated)}</td>
                           <td className="py-3 px-3 text-slate-400">{formatTRM(r.trmUsed)}</td>
                           <td className="py-3 px-3 font-bold text-emerald-400">{formatCOP(r.userProfitCop)}</td>
