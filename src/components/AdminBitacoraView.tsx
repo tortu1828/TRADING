@@ -477,6 +477,8 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
   const officialAdminCommission = cycleUserResults.reduce((sum, result) => sum + Number(result.adminCommissionCop || 0), 0);
   const officialSummary = isClosed ? dataStore.getFinancialSummaries().find(r => r.cycleId === currentCycle.cycleId) : undefined;
 
+  const closedGroupBreakdown = isClosed ? reconcileClosedTradeGroups(currentCycle, cycleOperations, cycleUserResults, dataStore.getUsers(), officialSummary) : undefined;
+
   // Handlers para purga de datos de prueba (SuperAdmin)
   const handleOpenPurgeModal = async () => {
     if (!hasOperationalCycle) return;
@@ -1206,9 +1208,11 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
             // Group card totals: saved participant accumulations, not a recalculation with current percentages.
             const verifiedGroupResults = users.map(u => uniqueFinancialMatch(u, cycleUserResults)).filter((r): r is CycleUserResult => !!r);
             const completeGroupResults = users.length > 0 && verifiedGroupResults.length === users.length;
-            const totalAppliedGrossCop = completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.totalGrossCop || 0),0) : undefined;
-            const totalGroupProfitCop = completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.userProfitCop || 0),0) : undefined;
-            const totalGroupAdminCop = completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.adminCommissionCop || 0),0) : undefined;
+            const historicalGroup = closedGroupBreakdown?.get(groupKey);
+            const historicalRows = historicalGroup ? Array.from(historicalGroup.rows.values()) : [];
+            const totalAppliedGrossCop = isClosed ? (closedGroupBreakdown ? historicalGroup?.gross ?? 0 : undefined) : completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.totalGrossCop || 0),0) : undefined;
+            const totalGroupProfitCop = isClosed ? (closedGroupBreakdown ? historicalGroup?.profit ?? 0 : undefined) : completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.userProfitCop || 0),0) : undefined;
+            const totalGroupAdminCop = isClosed ? (closedGroupBreakdown ? historicalGroup?.commission ?? 0 : undefined) : completeGroupResults ? verifiedGroupResults.reduce((n,r)=>n+Number(r.adminCommissionCop || 0),0) : undefined;
 
             const getCategoryBadge = (cat: BitacoraCategory) => {
               switch (cat) {
@@ -1275,7 +1279,8 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
 
                       <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-2">
                         <span>
-                          {users.length} {users.length === 1 ? 'Inversionista activo' : 'Inversionistas vinculados'}
+                          {users.length} {users.length === 1 ? 'Inversionista vinculado' : 'Inversionistas vinculados'}
+                          {isClosed && closedGroupBreakdown && <span className="text-amber-300"> · {historicalRows.length} participantes de los TRADES</span>}
                         </span>
                         <span>•</span>
                         <span className="font-mono text-blue-400 font-bold">
@@ -1300,18 +1305,18 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
                       </span>
                     </div>
                     <div>
-                      <span className="text-[10px] text-slate-500 block">Bruto miembros · ciclo:</span>
+                      <span className="text-[10px] text-slate-500 block">{isClosed ? "Bruto del grupo · cierre:" : "Bruto miembros · ciclo:"}</span>
                       <span className="text-sm font-bold text-slate-200">
                         {savedCop(totalAppliedGrossCop)}
                       </span>
                     </div>
                     <div>
-                      <span className="text-[10px] text-emerald-500/80 block font-semibold">Ganancia participantes · ciclo:</span>
+                      <span className="text-[10px] text-emerald-500/80 block font-semibold">{isClosed ? "Ganancia del grupo · cierre:" : "Ganancia participantes · ciclo:"}</span>
                       <span className="text-sm font-bold text-emerald-400">
                         {savedCop(totalGroupProfitCop)}
                       </span>
                     </div>
-                    <div><span className="text-[10px] text-amber-400 block font-semibold">Comisión Admin · ciclo:</span><span className="text-sm font-bold text-amber-400">{savedCop(totalGroupAdminCop)}</span></div>
+                    <div><span className="text-[10px] text-amber-400 block font-semibold">{isClosed ? "Comisión Admin del grupo · cierre:" : "Comisión Admin · ciclo:"}</span><span className="text-sm font-bold text-amber-400">{savedCop(totalGroupAdminCop)}</span></div>
                   </div>
 
                   {/* Action Buttons */}
@@ -1476,7 +1481,12 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
                       )}
                     </div>
 
-                    <ParticipantTradeHistory results={cycleUserResults.filter(r => users.some(u => matchesFinancialIdentity(u, r)))} operations={cycleOperations} profiles={dataStore.getUsers()} cycleId={currentCycle.cycleId} closed={isClosed} />
+                    {isClosed && operations.length > 0 && (closedGroupBreakdown ? <div className="space-y-2 border border-slate-800 rounded-xl p-3">
+                      <h3 className="text-xs uppercase font-bold text-slate-300">Participantes originales y ganancias de este grupo</h3>
+                      <p className="text-xs text-slate-400">Desglose conciliado con la liquidación definitiva. Solo operaciones de este capital; no suma otra vez las ganancias de todo el ciclo. TRM de cierre: {formatTRM(Number(currentCycle.closingTrm ?? officialSummary?.closingTrm))}.</p>
+                      <div className="overflow-x-auto"><table className="w-full text-xs text-left"><thead className="text-slate-400"><tr><th className="p-2">Inversionista</th><th className="p-2">Capital al cierre</th><th className="p-2">USD del grupo</th><th className="p-2">Bruto</th><th className="p-2">Ganancia participante</th><th className="p-2">Comisión Admin</th></tr></thead><tbody className="divide-y divide-slate-800">{historicalRows.map(row => <tr key={row.result.id}><td className="p-2">{row.result.userName || row.result.userCode}{isSelfAdminResult(row.result,dataStore.getUsers()) && <span className="block text-amber-300">SuperAdmin · Inversionista</span>}</td><td className="p-2">{savedCop(row.result.currentCycleCapitalCop ?? row.result.groupCapitalCop ?? row.result.cycleCapitalCop)}</td><td className="p-2">{formatUSD(row.usd)}</td><td className="p-2">{savedCop(row.gross)}</td><td className="p-2 text-emerald-400">{savedCop(row.profit)}</td><td className="p-2 text-amber-400">{savedCop(row.commission)}</td></tr>)}</tbody></table></div>
+                    </div> : <p className="text-xs text-amber-300">Desglose del grupo pendiente de conciliación completa. Los TRADES y las liquidaciones oficiales se conservan; no se estiman importes.</p>)}
+                    <ParticipantTradeHistory results={cycleUserResults.filter(r => users.some(u => matchesFinancialIdentity(u, r)) || historicalRows.some(row=>row.result.id===r.id))} operations={cycleOperations} profiles={dataStore.getUsers()} cycleId={currentCycle.cycleId} closed={isClosed} />
 
                     {/* 2. Historial de Operaciones Diarias del Grupo */}
                     <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
@@ -2179,6 +2189,72 @@ const TradeRecipientLabel: React.FC<{op: DailyGroupOperation; results: CycleUser
   const matches = results.filter(r => persistedParticipantTrades(r,profiles,[op],op.cycleId).length > 0);
   return <span>{tradeRecipientScope(op)}{matches.length > 0 && <span className="block text-[10px] text-slate-400">{matches.map(r=>r.userName || r.userCode).join(' · ')}</span>}</span>;
 };
+
+// Read-only attribution of closed-cycle totals to original trade groups.
+// A complete reconciliation is mandatory; no current capital or percentage fallback.
+function reconcileClosedTradeGroups(cycle: MonthlyCycle, operations: DailyGroupOperation[], results: CycleUserResult[], profiles: UserProfile[], summary?: import('../types').CycleFinancialSummary) {
+  type Amounts = { usd: number; gross: number; profit: number; commission: number };
+  type Row = Amounts & { result: CycleUserResult };
+  type Group = Amounts & { rows: Map<number, Row> };
+  const zero = (): Amounts => ({usd:0,gross:0,profit:0,commission:0});
+  const numeric = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  const near = (a: unknown,b: unknown,tolerance = .01) => numeric(a) && numeric(b) && Math.abs(a-b) <= tolerance;
+  const rate = (v: unknown) => numeric(v) && v >= 0 && v <= 100 ? (v > 1 ? v / 100 : v) : undefined;
+  const trm = cycle.closingTrm ?? summary?.closingTrm;
+  if (cycle.status !== 'CLOSED' || !summary || summary.cycleId !== cycle.cycleId || !numeric(trm) || trm <= 0 || !near(trm,summary.closingTrm) || !results.length) return undefined;
+  const ids = (r: FinancialIdentity) => [r.id,r.uid,r.userId,r.userUid].filter((v): v is string => typeof v === 'string' && v.length > 0);
+  const aliases = new Map<string, Set<number>>();
+  const seenResults = new Set<string>();
+  const percentages: {u:number;a:number}[] = [];
+  for (const [i,r] of results.entries()) {
+    if (r.cycleId !== cycle.cycleId || r.isCycleClosed !== true || !r.id || seenResults.has(r.id)) return undefined;
+    seenResults.add(r.id);
+    const u = rate(r.userPercentage), a = rate(r.adminPercentage);
+    if (u === undefined || a === undefined || !near(u+a,1,1e-8)) return undefined;
+    percentages.push({u,a});
+    const keys = new Set(ids(r));
+    const matches = profiles.filter(p=>ids(p).some(k=>keys.has(k)));
+    if (matches.length > 1) return undefined;
+    if (matches.length === 1) ids(matches[0]).forEach(k=>keys.add(k));
+    for (const k of keys) { if (!aliases.has(k)) aliases.set(k,new Set()); aliases.get(k)!.add(i); }
+  }
+  if (Array.from(aliases.values()).some(v=>v.size!==1)) return undefined;
+  const groups = new Map<string,Group>();
+  const userUsd = results.map(()=>0);
+  const seenOps = new Set<string>();
+  for (const op of operations) {
+    const recipients = op.authorizedUids;
+    if (op.cycleId !== cycle.cycleId || !op.id || seenOps.has(op.id) || !numeric(op.amountUsd) || !numeric(op.groupCapitalCop) || op.groupCapitalCop <= 0 || !['AZUL','VERDE','NEGRA'].includes(op.category) || op.isPublicToActiveUsers === true || !Array.isArray(recipients) || !recipients.length || new Set(recipients).size !== recipients.length) return undefined;
+    seenOps.add(op.id);
+    const matched = recipients.map(k=>aliases.get(k));
+    if (matched.some(m=>!m || m.size!==1)) return undefined;
+    const targets = matched.map(m=>Array.from(m!)[0]);
+    if (new Set(targets).size !== targets.length || (op.targetType === 'INDIVIDUAL' && targets.length !== 1)) return undefined;
+    for (const direct of [op.userUid,op.userId].filter(Boolean)) {
+      const m = aliases.get(direct!); if (!m || m.size !== 1 || targets.length !== 1 || !m.has(targets[0])) return undefined;
+    }
+    const key = `${op.category}_${op.groupCapitalCop}`;
+    if (!groups.has(key)) groups.set(key,{...zero(),rows:new Map()});
+    const group = groups.get(key)!;
+    for (const i of targets) {
+      userUsd[i] += op.amountUsd;
+      if (!group.rows.has(i)) group.rows.set(i,{...zero(),result:results[i]});
+      group.rows.get(i)!.usd += op.amountUsd;
+    }
+  }
+  for (const [i,r] of results.entries()) {
+    const gross=userUsd[i]*trm;
+    if (!near(userUsd[i],r.totalUsdOperated,1e-6) || !near(gross,r.totalGrossCop) || !near(gross*percentages[i].u,r.userProfitCop) || !near(gross*percentages[i].a,r.adminCommissionCop)) return undefined;
+  }
+  if (!near(results.reduce((s,r)=>s+r.totalGrossCop,0),summary.totalGrossCop) || !near(results.reduce((s,r)=>s+r.userProfitCop,0),summary.totalUsersProfitCop) || !near(results.reduce((s,r)=>s+r.adminCommissionCop,0),summary.totalAdminCommissionCop)) return undefined;
+  for (const group of groups.values()) for (const [i,row] of group.rows) {
+    row.gross=row.usd*trm; row.profit=row.gross*percentages[i].u; row.commission=row.gross*percentages[i].a;
+    group.usd+=row.usd; group.gross+=row.gross; group.profit+=row.profit; group.commission+=row.commission;
+  }
+  const totals = Array.from(groups.values()).reduce((s,g)=>({gross:s.gross+g.gross,profit:s.profit+g.profit,commission:s.commission+g.commission}),{gross:0,profit:0,commission:0});
+  if (!near(totals.gross,summary.totalGrossCop) || !near(totals.profit,summary.totalUsersProfitCop) || !near(totals.commission,summary.totalAdminCommissionCop)) return undefined;
+  return groups;
+}
 
 const BITACORA_CATEGORIES: BitacoraCategory[] = ['AZUL', 'VERDE', 'NEGRA'];
 const categoryStyle = (category: BitacoraCategory) => category === 'AZUL' ? 'text-blue-300 border-blue-500/30 bg-blue-950/40' : category === 'VERDE' ? 'text-emerald-300 border-emerald-500/30 bg-emerald-950/40' : 'text-slate-200 border-slate-600 bg-slate-950/60';
