@@ -139,41 +139,13 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
     return null;
   };
 
-  const [selectedCycleId, setSelectedCycleId] = useState<string>(() => {
-    if (propSelectedCycleId) return propSelectedCycleId;
-    const closeToStartSourceId = getCloseToStartSourceId();
-    if (closeToStartSourceId) return closeToStartSourceId;
-    return activeCycle ? activeCycle.cycleId : (dataStore.getCycles()[0]?.cycleId || '');
-  });
-
-  // Secure unidimensional propagation to prevent react state update loops
-  useEffect(() => {
-    if (propSelectedCycleId && propSelectedCycleId !== selectedCycleId) {
-      setSelectedCycleId(propSelectedCycleId);
-    }
-  }, [propSelectedCycleId]);
-
-  // Al entrar a reinversion durante PREPARING, seleccionar automaticamente
-  // el ciclo cerrado de origen en vez de la ficha del ciclo sucesor.
-  useEffect(() => {
-    if (currentTab === 'reinvestment' && isCloseToStartCase &&
-        selectedCycleId === preparingCycleId) {
-      const sourceId = getCloseToStartSourceId();
-      if (sourceId) setSelectedCycleId(sourceId);
-    }
-  }, [currentTab, isCloseToStartCase, selectedCycleId, preparingCycleId]);
-
-  // Fail-safe initialization to activeCycleId
-  useEffect(() => {
-    if (activeCycle && (!selectedCycleId || !dataStore.getCycleById(selectedCycleId))) {
-      const closeToStartSourceId = getCloseToStartSourceId();
-      const targetCycleId = propSelectedCycleId || closeToStartSourceId || activeCycle.cycleId;
-      setSelectedCycleId(targetCycleId);
-      if (onSelectCycle) {
-        onSelectCycle(targetCycleId);
-      }
-    }
-  }, [activeCycle]);
+  const [explicitCycleId, setSelectedCycleId] = useState<string>('');
+  const requestedCycleId = propSelectedCycleId || explicitCycleId;
+  const sourceId = getCloseToStartSourceId();
+  const defaultCycleId = sourceId || activeCycle.cycleId;
+  const selectedCycleId = currentTab === 'reinvestment' && sourceId && requestedCycleId === preparingCycleId
+    ? sourceId
+    : (requestedCycleId && dataStore.getCycleById(requestedCycleId) ? requestedCycleId : defaultCycleId);
 
   const currentCycle = dataStore.getCycleById(selectedCycleId) || activeCycle;
 
@@ -282,19 +254,20 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
     );
   }
 
-  const userResult =
-    dataStore.getUserResultForUser(currentUser.id, selectedCycleId) ||
-    (currentUser.uid ? dataStore.getUserResultForUser(currentUser.uid, selectedCycleId) : undefined) ||
-    dataStore.getUserResultForUser(currentUser.userCode, selectedCycleId) ||
-    (currentUser.email ? dataStore.getUserResultForUser(currentUser.email, selectedCycleId) : undefined);
+  const matchingResults = dataStore.getAllUserResults().filter(r => r.cycleId === selectedCycleId && (
+    r.userId === currentUser.id || (currentUser.uid && (r.userUid === currentUser.uid || r.userId === currentUser.uid))
+  ));
+  const userResult = matchingResults.length === 1 ? matchingResults[0] : undefined;
 
-  const allUserHistoricalResults = dataStore.getUserResults().filter(
-    (r) =>
+  const allUserHistoricalResults = dataStore.getAllUserResults().filter(
+    (r) => r.isCycleClosed === true && dataStore.getCycleById(r.cycleId)?.status === 'CLOSED' && (
       r.userId === currentUser.id ||
-      r.userCode === currentUser.userCode ||
-      (currentUser.uid && (r.userUid === currentUser.uid || r.userId === currentUser.uid)) ||
-      (currentUser.email && r.email && currentUser.email.toLowerCase() === currentUser.email.toLowerCase())
-  );
+      (currentUser.uid && (r.userUid === currentUser.uid || r.userId === currentUser.uid))
+    )
+  ).sort((a, b) => allCycles.findIndex(c => c.cycleId === a.cycleId) - allCycles.findIndex(c => c.cycleId === b.cycleId));
+  const isHistorical = currentCycle?.status === 'CLOSED';
+  const historicalCapital = userResult ? (userResult.currentCycleCapitalCop ?? userResult.groupCapitalCop ?? userResult.cycleCapitalCop) : null;
+  const shownCapital = isHistorical ? historicalCapital : currentUser.currentCapital;
 
   // User Reinvestments
   const userReinvestments = dataStore.getReinvestments().filter(
@@ -315,8 +288,9 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
     marketTrmCandidate < 10000 &&
     String(config?.trmSource || '').trim().toLowerCase() === 'dolar-colombia.com';
 
-  const capitalEquivalentUsd = hasAuthoritativeMarketTrm
-    ? currentUser.currentCapital / marketTrmCandidate
+  const displayCapitalTrm = isHistorical ? Number(userResult?.trmUsed || currentCycle?.closingTrm || currentCycle?.trmApplied || 0) : (hasAuthoritativeMarketTrm ? marketTrmCandidate : 0);
+  const capitalEquivalentUsd = shownCapital != null && displayCapitalTrm > 0
+    ? shownCapital / displayCapitalTrm
     : null;
 
   const capitalEquivalentUsdLabel =
@@ -333,7 +307,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
   // Después de cerrar A, la radicación todavía corresponde a A y se dirige
   // exclusivamente al sucesor B en preparación. Nunca a un ciclo antiguo.
   const canSubmitForSelectedCycle =
-    (selectedCycleId === activeCycle?.cycleId && selectedCycleObj?.operationalStatus === 'STARTED' && selectedCycleObj?.status !== 'CLOSED') ||
+    (selectedCycleId === operationalCycleId && selectedCycleObj?.operationalStatus === 'STARTED' && selectedCycleObj?.status !== 'CLOSED' && !selectedCycleObj?.isClosing) ||
     (isCloseToStartCase && selectedCycleObj?.status === 'CLOSED' &&
       selectedCycleObj?.nextCycleId === preparingCycleId &&
       dataStore.getCycleById(preparingCycleId || '')?.operationalStatus === 'PREPARING' &&
@@ -551,10 +525,11 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 flex items-center gap-2 flex-wrap">
-              <span>Capital:</span>
+              <span>{isHistorical ? 'Capital operativo del ciclo:' : 'Capital actual:'}</span>
               <strong className="text-slate-100 font-mono font-bold">
-                {formatCOP(currentUser.currentCapital)}
+                {shownCapital == null ? 'No disponible' : formatCOP(shownCapital)}
               </strong>
+              {isHistorical && <span className="text-xs text-slate-400">Capital actual del perfil: {formatCOP(currentUser.currentCapital)}</span>}
               <span className="text-slate-600">•</span>
               <span>Equivalente:</span>
               <strong className="text-blue-300 font-mono font-bold">
@@ -717,7 +692,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
       {/* ========================================================================= */}
       {currentTab === 'summary' && (() => {
         const targetCycleId = selectedCycleId || activeCycle?.cycleId || currentCycle?.cycleId || '';
-        const userCategory = currentUser.category || getCategoryForCapital(currentUser.currentCapital) || 'AZUL';
+        const userCategory = (isHistorical ? userResult?.cycleCategory : currentUser.category) || (shownCapital != null ? getCategoryForCapital(shownCapital) : undefined) || 'AZUL';
 
         // 1. Obtener de forma estricta ÚNICAMENTE las operaciones reales de este usuario (o de su grupo exacto)
         const userDailyOps = dataStore.getDailyOperationsForUser(currentUser, targetCycleId);
@@ -726,8 +701,9 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
         // Si hay operaciones diarias registradas en este ciclo (ej: 3 trades de 123 USD = 369 USD),
         // esa es la verdad operativa en tiempo real para este inversionista.
         // Si no hay operaciones diarias aún, consultar el userResult del ciclo si existe.
-        const liveTotalUsd =
-          userDailyOps.length > 0
+        const liveTotalUsd = isHistorical
+          ? (userResult?.totalUsdOperated ?? 0)
+          : userDailyOps.length > 0
             ? sumDailyUsd
             : (userResult?.totalUsdOperated ?? 0);
 
@@ -780,8 +756,9 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
             0
           );
 
-        const liveTrm =
-          userDailyOps.length > 0 &&
+        const liveTrm = isHistorical
+          ? Number(userResult?.trmUsed || currentCycle?.closingTrm || currentCycle?.trmApplied || 0)
+          : userDailyOps.length > 0 &&
           Number.isFinite(dailyEffectiveTrm) &&
           dailyEffectiveTrm > 0
             ? dailyEffectiveTrm
@@ -803,12 +780,12 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
           currentUser.adminPercentage
         );
 
-        const displayGrossCop = liveCalc.grossCop;
-        const displayUserProfitCop = liveCalc.userProfitCop;
-        const displayUserProfitUsd = liveCalc.userProfitUsd;
-        const displayAdminCommissionCop = liveCalc.adminCommissionCop;
+        const displayGrossCop = isHistorical ? (userResult?.totalGrossCop ?? 0) : liveCalc.grossCop;
+        const displayUserProfitCop = isHistorical ? (userResult?.userProfitCop ?? 0) : liveCalc.userProfitCop;
+        const displayUserProfitUsd = isHistorical ? (userResult?.userProfitUsd ?? 0) : liveCalc.userProfitUsd;
+        const displayAdminCommissionCop = isHistorical ? (userResult?.adminCommissionCop ?? 0) : liveCalc.adminCommissionCop;
 
-        const hasActivity = userDailyOps.length > 0 || (userResult && userResult.totalUsdOperated > 0);
+        const hasActivity = isHistorical ? Boolean(userResult?.isCycleClosed) : (userDailyOps.length > 0 || Boolean(userResult && userResult.totalUsdOperated !== 0));
 
         return (
           <div className="space-y-6">
@@ -816,10 +793,10 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
               <div className="p-8 rounded-2xl bg-slate-900 border border-slate-800 text-center space-y-3 shadow-xl">
                 <Clock className="w-12 h-12 mx-auto text-amber-400/80 animate-pulse" />
                 <h3 className="text-base font-bold text-slate-200">
-                  Sin Operaciones Diarias Registradas Aún en {currentCycle?.name || selectedCycleId}
+                  {isHistorical ? 'Liquidación histórica no disponible' : 'Sin operaciones diarias registradas aún'} en {currentCycle?.name || selectedCycleId}
                 </h3>
                 <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                  Tu capital (<strong className="text-slate-200">{formatCOP(currentUser.currentCapital)}</strong>, Categoría <span className="text-blue-400 font-bold">{userCategory}</span>) se encuentra activo en la mesa de operaciones. Tan pronto como la mesa de trading registre las primeras operaciones diarias de tu grupo, se actualizarán tus métricas automáticamente en tiempo real.
+                  {isHistorical ? 'No se encontró una liquidación definitiva inequívoca para este período. No se estimarán valores históricos.' : <>Tu capital (<strong className="text-slate-200">{formatCOP(currentUser.currentCapital)}</strong>, Categoría <span className="text-blue-400 font-bold">{userCategory}</span>) se actualizará cuando existan operaciones de tu grupo.</>}
                 </p>
               </div>
             ) : (
@@ -945,7 +922,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                             <th className="py-2.5 px-3"># / Fecha</th>
                             <th className="py-2.5 px-3">Operación (USD)</th>
                             <th className="py-2.5 px-3">Equivalente (COP)</th>
-                            <th className="py-2.5 px-3">Tu Ganancia Neta ({currentUser.userPercentage || 75}%)</th>
+                            <th className="py-2.5 px-3">{isHistorical ? 'Liquidación individual' : `Tu Ganancia Neta (${currentUser.userPercentage || 75}%)`}</th>
                             <th className="py-2.5 px-3">Notas</th>
                           </tr>
                         </thead>
@@ -966,13 +943,13 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                                   {formatUSD(op.amountUsd)}
                                 </td>
                                 <td className="py-2 px-3 text-blue-300">
-                                  {formatCOP(op.amountUsd * liveTrm)}
+                                  {isHistorical ? (op.grossCop != null && Number.isFinite(Number(op.grossCop)) ? formatCOP(Number(op.grossCop)) : 'No disponible') : formatCOP(op.amountUsd * liveTrm)}
                                 </td>
                                 <td className="py-2 px-3 text-emerald-300 font-bold">
-                                  {formatCOP(opProfitCop)}
+                                  {isHistorical ? 'Ver total oficial' : <>{formatCOP(opProfitCop)}
                                   <span className="block text-[9px] text-emerald-500/80 font-normal">
                                     {formatUSD(opProfitUsd)}
-                                  </span>
+                                  </span></>}
                                 </td>
                                 <td className="py-2 px-3 text-slate-400 text-[10px] font-sans italic">
                                   {op.notes || (op.userName ? `Trade para ${op.userName}` : 'Operación de trading diario')}
@@ -1141,7 +1118,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                   {allUserHistoricalResults.map((r) => (
                     <div key={r.id} className="py-3.5 space-y-2 text-xs">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-slate-100 text-sm">{r.cycleId}</span>
+                        <span className="font-bold text-slate-100 text-sm">{getCycleDisplayName(r.cycleId)}</span>
                         <span className="font-mono font-bold text-emerald-400 text-sm">
                           {formatCOP(r.userProfitCop)}
                         </span>
@@ -1174,7 +1151,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                     <tbody className="divide-y divide-slate-800/60 font-mono">
                       {allUserHistoricalResults.map((r) => (
                         <tr key={r.id} className="hover:bg-slate-950/40 transition">
-                          <td className="py-3 px-3 font-bold text-slate-200">{r.cycleId}</td>
+                          <td className="py-3 px-3 font-bold text-slate-200">{getCycleDisplayName(r.cycleId)}</td>
                           <td className="py-3 px-3 text-slate-300">{formatUSD(r.totalUsdOperated)}</td>
                           <td className="py-3 px-3 text-slate-400">{formatTRM(r.trmUsed)}</td>
                           <td className="py-3 px-3 font-bold text-emerald-400">{formatCOP(r.userProfitCop)}</td>
@@ -1252,7 +1229,7 @@ export const UserPortalView: React.FC<UserPortalViewProps> = ({
                   {formatCOP(currentUser.currentCapital)}
                 </span>
                 <span className="text-[10px] text-blue-400 font-sans block mt-0.5">
-                  {capitalEquivalentUsdLabel}
+                  {hasAuthoritativeMarketTrm ? formatUSD(currentUser.currentCapital / marketTrmCandidate) + ' USD' : 'TRM no disponible'}
                 </span>
               </div>
 

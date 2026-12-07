@@ -31,10 +31,8 @@ const MainLayout: React.FC = () => {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [showTrmModal, setShowTrmModal] = useState(false);
   const [showNotifModal, setShowNotifModal] = useState(false);
-  const [selectedCycleId, setSelectedCycleId] = useState<string>(() => {
-    const active = dataStore.getActiveCycle();
-    return active ? active.cycleId : (dataStore.getCycles()[0]?.cycleId || '');
-  });
+  // Empty means follow the canonical display cycle as Firestore loads.
+  const [selectedCycleId, setSelectedCycleId] = useState<string>('');
 
   const handleToggleSidebar = () => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {

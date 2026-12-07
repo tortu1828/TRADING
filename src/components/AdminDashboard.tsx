@@ -37,10 +37,20 @@ interface AdminDashboardProps {
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) => {
+  const [, setRefreshTick] = useState(0);
+  React.useEffect(() => dataStore.subscribe(() => setRefreshTick(t => t + 1)), []);
   const activeCycle = dataStore.getActiveCycle();
+  const historical = activeCycle.status === 'CLOSED';
+  const results = dataStore.getUserResults(activeCycle.cycleId);
+  const official = dataStore.getFinancialSummaries().find(s => s.cycleId === activeCycle.cycleId);
   const allUsers = dataStore.getActiveUsers();
   const allCycles = dataStore.getCycles();
   const categoryGroups = dataStore.getCategoryGroups(activeCycle.cycleId);
+  const cohortUsers = historical || activeCycle.operationalStatus === 'STARTED'
+    ? Object.values(categoryGroups).flatMap(g => g.flatMap(group => group.users)) : allUsers;
+  const displayCapital = historical
+    ? (official?.currentManagedCapitalCop ?? results.reduce((sum,r) => sum + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0))
+    : cohortUsers.reduce((sum, user) => sum + user.currentCapital, 0);
   const reinvestments = dataStore.getReinvestments().filter((r) => r.status === 'PENDING');
   const investments = dataStore.getInvestments().filter((i) => i.status === 'PENDING');
   const recentLogs = dataStore.getAuditLogs().slice(0, 4);
@@ -113,13 +123,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
   };
 
   // Totales por bitácora
-  const azulUsers = allUsers.filter((u) => u.category === 'AZUL');
+  const azulUsers = cohortUsers.filter((u) => u.category === 'AZUL');
   const azulCapital = azulUsers.reduce((sum, u) => sum + u.currentCapital, 0);
 
-  const verdeUsers = allUsers.filter((u) => u.category === 'VERDE');
+  const verdeUsers = cohortUsers.filter((u) => u.category === 'VERDE');
   const verdeCapital = verdeUsers.reduce((sum, u) => sum + u.currentCapital, 0);
 
-  const negraUsers = allUsers.filter((u) => u.category === 'NEGRA');
+  const negraUsers = cohortUsers.filter((u) => u.category === 'NEGRA');
   const negraCapital = negraUsers.reduce((sum, u) => sum + u.currentCapital, 0);
 
   const totalCapital = azulCapital + verdeCapital + negraCapital || 1;
@@ -152,10 +162,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
               Resumen General
             </h1>
             <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/20">
-              {activeCycle.name}
+              {activeCycle.name}{historical ? ' · Cerrado' : ''}
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
+            {historical && <span className="block mb-1">Capital actual de perfiles activos: {formatCOP(allUsers.reduce((sum,u) => sum + u.currentCapital, 0))}</span>}
             TRM del ciclo: <span className="font-mono font-bold text-slate-300">{formatTRM(activeCycle.trmApplied)} COP</span> • Cierre al {closureProgressPct}% ({activeCycle.calculatedGroupsCount}/{activeCycle.totalGroupsCount} grupos)
           </p>
         </div>
@@ -193,18 +204,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
         {/* Card 1: Capital Administrado */}
         <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 shadow-sm flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Capital Administrado</span>
+            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">{historical ? 'Capital operativo al cierre' : 'Capital administrado'}</span>
             <div className="w-7 h-7 rounded-lg bg-blue-500/10 text-blue-400 flex items-center justify-center">
               <Coins className="w-3.5 h-3.5" />
             </div>
           </div>
           <div>
             <p className="text-xl sm:text-2xl font-black text-slate-100 font-mono tracking-tight">
-              {formatCOP(activeCycle.totalManagedCapital)}
+              {formatCOP(displayCapital)}
             </p>
             <p className="text-xs text-slate-400 mt-1.5 flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-slate-500" />
-              <span>{activeCycle.totalUsersActive} Inversionistas activos</span>
+              <span>{cohortUsers.length} {historical ? 'participantes del ciclo' : 'inversionistas'}</span>
             </p>
           </div>
         </div>

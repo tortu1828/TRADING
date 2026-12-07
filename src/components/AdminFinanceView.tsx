@@ -61,7 +61,8 @@ export const AdminFinanceView: React.FC<AdminFinanceViewProps> = ({ onNavigate }
   // Selected cycle for detailed analysis
   const cycles = dataStore.getCycles();
   const activeCycle = dataStore.getActiveCycle();
-  const [selectedCycleId, setSelectedCycleId] = useState<string>(activeCycle.cycleId);
+  const [explicitCycleId, setSelectedCycleId] = useState<string>('');
+  const selectedCycleId = explicitCycleId && dataStore.getCycleById(explicitCycleId) ? explicitCycleId : activeCycle.cycleId;
 
   // Status message
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -84,22 +85,23 @@ export const AdminFinanceView: React.FC<AdminFinanceViewProps> = ({ onNavigate }
   const currentCycle = dataStore.getCycleById(selectedCycleId) || activeCycle;
   const isClosed = currentCycle.status === 'CLOSED';
   const trm = currentCycle.trmApplied;
-  const allUsers = dataStore.getActiveUsers();
   const groupCalculations = dataStore.getGroupCalculations(selectedCycleId);
   const userResults = dataStore.getUserResults(selectedCycleId);
   const categoryGroups = dataStore.getCategoryGroups(selectedCycleId);
+  const allUsers = isClosed || currentCycle.operationalStatus === 'STARTED' ? Object.values(categoryGroups).flatMap(groups => groups.flatMap(group => group.users)) : dataStore.getActiveUsers();
 
   // Financial aggregates for the selected cycle
-  const totalCapitalCOP = currentCycle.totalManagedCapital;
+  const summary = dataStore.getFinancialSummaries().find(s => s.cycleId === selectedCycleId);
+  const totalCapitalCOP = isClosed ? (summary?.currentManagedCapitalCop ?? userResults.reduce((sum, r) => sum + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0)) : (currentCycle.operationalStatus === 'STARTED' ? userResults.reduce((sum, r) => sum + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0) : currentCycle.totalManagedCapital);
   const totalCapitalUSD = trm > 0 ? totalCapitalCOP / trm : 0;
 
-  const totalGrossUSD = currentCycle.totalGrossUsd;
-  const totalGrossCOP = currentCycle.totalGrossCop;
+  const totalGrossUSD = isClosed ? (summary?.totalGrossUsd ?? userResults.reduce((sum, r) => sum + (r.totalUsdOperated ?? 0), 0)) : currentCycle.totalGrossUsd;
+  const totalGrossCOP = isClosed ? (summary?.totalGrossCop ?? userResults.reduce((sum, r) => sum + (r.totalGrossCop ?? 0), 0)) : currentCycle.totalGrossCop;
 
-  const totalClientProfitCOP = currentCycle.totalUsersProfitCop;
+  const totalClientProfitCOP = isClosed ? (summary?.totalUsersProfitCop ?? userResults.reduce((sum, r) => sum + (r.userProfitCop ?? 0), 0)) : currentCycle.totalUsersProfitCop;
   const totalClientProfitUSD = trm > 0 ? totalClientProfitCOP / trm : 0;
 
-  const totalAdminCommissionCOP = currentCycle.totalAdminCommissionCop;
+  const totalAdminCommissionCOP = isClosed ? (summary?.totalAdminCommissionCop ?? userResults.reduce((sum, r) => sum + (r.adminCommissionCop ?? 0), 0)) : currentCycle.totalAdminCommissionCop;
   const totalAdminCommissionUSD = trm > 0 ? totalAdminCommissionCOP / trm : 0;
 
   const effectiveYieldPct =

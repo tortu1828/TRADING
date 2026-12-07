@@ -18,7 +18,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
   const targetUid = (isSuperAdmin && targetUserUid) ? targetUserUid : (authUser?.uid || '');
   
   // Estado para forzar actualización reactiva con dataStore
-  const [, setTick] = useState<number>(0);
+  const [tick, setTick] = useState<number>(0);
   useEffect(() => {
     const unsub = dataStore.subscribe(() => {
       setTick((t) => t + 1);
@@ -30,32 +30,24 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
   const userProfile = useMemo(() => {
     if (!targetUid) return null;
     return dataStore.getUserById(targetUid);
-  }, [targetUid]);
+  }, [targetUid, tick]);
 
   // Obtener todos los ciclos disponibles ordenados cronológicamente
   const allCycles = useMemo(() => {
-    return [...dataStore.getCycles()].sort((a, b) => a.cycleId.localeCompare(b.cycleId));
-  }, []);
+    return dataStore.getCycles();
+  }, [tick]);
 
   // Obtener el ciclo activo actual
   const activeCycle = useMemo(() => {
     return dataStore.getActiveCycle();
-  }, []);
+  }, [tick]);
 
   // ID del ciclo seleccionado para detalle KPI
-  const [selectedCycleId, setSelectedCycleId] = useState<string>(() => {
-    return activeCycle?.cycleId || allCycles[allCycles.length - 1]?.cycleId || '';
-  });
+  const [explicitCycleId, setSelectedCycleId] = useState<string>('');
+  const selectedCycleId = explicitCycleId && allCycles.some(c => c.cycleId === explicitCycleId) ? explicitCycleId : (activeCycle?.operationalStatus === 'PREPARING' ? dataStore.getLatestClosedCycle()?.cycleId || '' : activeCycle?.cycleId || '');
 
   // Filtro de rango temporal para gráficos
   const [selectedRange, setSelectedRange] = useState<StatisticsRange>('6');
-
-  // Asegurar que si cambia el ciclo activo o carga de ciclos, se inicialice correctamente
-  useEffect(() => {
-    if (!selectedCycleId && allCycles.length > 0) {
-      setSelectedCycleId(activeCycle?.cycleId || allCycles[allCycles.length - 1]?.cycleId);
-    }
-  }, [allCycles, activeCycle, selectedCycleId]);
 
   // Obtener todos los resultados del usuario en memoria para procesar estadísticas
   const userResultsRaw = useMemo(() => {
@@ -63,11 +55,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
     // Filtrar los resultados asociados al UID objetivo de las colecciones sincronizadas
     return dataStore.getAllUserResults()
       .filter((r) => r.userUid === targetUid || r.userId === targetUid)
-      .sort((a, b) => a.cycleId.localeCompare(b.cycleId));
-  }, [targetUid]);
+      .sort((a, b) => allCycles.findIndex(c => c.cycleId === a.cycleId) - allCycles.findIndex(c => c.cycleId === b.cycleId));
+  }, [targetUid, tick, allCycles]);
 
   // Mapear los nombres de ciclos para visualización amigable en gráficas
   const getCycleTitle = (id: string) => {
+    const name = dataStore.getCycleById(id)?.name;
+    if (name) return name;
     const parts = id.split('-');
     if (parts.length !== 2) return id;
     const [year, month] = parts;
@@ -80,17 +74,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
   const processedStatistics = useMemo<UserCycleStatistic[]>(() => {
     if (userResultsRaw.length === 0) return [];
 
-    return userResultsRaw.map((res, index) => {
+    return userResultsRaw.map((res) => {
       const cycleObj = dataStore.getCycleById(res.cycleId);
       
       // Determinar Capital Siguiente de forma autoritativa (Ciclo N+1)
       let nextCapital: number | 'N/D' = 'N/D';
-      if (index < userResultsRaw.length - 1) {
-        nextCapital = userResultsRaw[index + 1].cycleCapitalCop;
-      } else {
-        // En el último ciclo no existe ciclo N+1 posterior; no se infiere de proyecciones
-        nextCapital = 'N/D';
-      }
+      const successor = userResultsRaw.find(next => next.cycleId === cycleObj?.nextCycleId);
+      if (successor) nextCapital = successor.initialCycleCapitalCop ?? successor.cycleCapitalCop;
 
       const returnPercent = (res.cycleCapitalCop && res.cycleCapitalCop > 0)
         ? ((res.userProfitCop || 0) / res.cycleCapitalCop) * 100
@@ -107,8 +97,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
         trmUsed: res.trmUsed || 0,
         cycleCategory: res.cycleCategory || 'AZUL',
         groupCapitalCop: res.groupCapitalCop || 0,
-        userPercentage: res.userPercentage || 75,
-        adminPercentage: res.adminPercentage || 25,
+        userPercentage: res.userPercentage ?? 75,
+        adminPercentage: res.adminPercentage ?? 25,
         nextCapitalCop: nextCapital,
         returnPercent: returnPercent,
       };
@@ -138,7 +128,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
 
     // Estadísticas del ciclo específico seleccionado
     const selectedStat = processedStatistics.find((s) => s.cycleId === selectedCycleId);
-    const fallbackCapital = userProfile?.currentCapital || 0;
+    const fallbackCapital = dataStore.getCycleById(selectedCycleId)?.status === 'CLOSED' ? 0 : (userProfile?.currentCapital || 0);
 
     const cycleCapitalCop = selectedStat ? selectedStat.cycleCapitalCop : fallbackCapital;
     const cycleProfitCop = selectedStat ? selectedStat.userProfitCop : 0;
@@ -175,11 +165,11 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({ targetUserUid })
   const isSelectedCycleOpen = useMemo(() => {
     const cycleObj = dataStore.getCycleById(selectedCycleId);
     return cycleObj ? cycleObj.status === 'OPEN' || cycleObj.status === 'REOPENED' : false;
-  }, [selectedCycleId]);
+  }, [selectedCycleId, tick]);
 
   const selectedCycleTitle = useMemo(() => {
     return getCycleTitle(selectedCycleId);
-  }, [selectedCycleId]);
+  }, [selectedCycleId, tick]);
 
   // Caso: Inversionista no tiene historial registrado aún
   if (processedStatistics.length === 0) {

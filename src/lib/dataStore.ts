@@ -819,7 +819,18 @@ class DataStore {
   }
 
   public getCycles(): MonthlyCycle[] {
-    return this.cycles;
+    // UUIDs are not chronological; order by the opening date (not the close date).
+    return [...this.cycles].sort((a, b) => {
+      const time = (c: MonthlyCycle) => Date.parse(c.startedAt || c.openedAt || c.createdAt || '') || 0;
+      return time(a) - time(b) || a.cycleId.localeCompare(b.cycleId);
+    });
+  }
+
+  public getLatestClosedCycle(): MonthlyCycle | undefined {
+    const closed = this.getCycles().filter(c => c.status === 'CLOSED');
+    // The tip of the closed chain wins over a historical cycle closed again later.
+    const tips = closed.filter(c => !closed.some(next => next.previousCycleId === c.cycleId));
+    return tips[tips.length - 1];
   }
 
   public getFinancialSummaries(): CycleFinancialSummary[] {
@@ -831,12 +842,15 @@ class DataStore {
   }
 
   public getActiveCycle(): MonthlyCycle {
-    const cycle = this.cycles.find((c) => c.cycleId === this.config.activeCycleId || c.id === this.config.activeCycleId);
-    if (cycle) return cycle;
-    if (this.cycles && this.cycles.length > 0) return this.cycles[0];
+    const operational = this.getCycleById(this.config.operationalCycleId || '');
+    if (operational && operational.status !== 'CLOSED' && operational.operationalStatus === 'STARTED') return operational;
+    const preparing = this.getCycleById(this.config.preparingCycleId || '');
+    if (preparing && preparing.status === 'OPEN' && preparing.operationalStatus === 'PREPARING') return preparing;
+    const latestClosed = this.getLatestClosedCycle();
+    if (latestClosed) return latestClosed;
 
     // Fallback seguro cuando la base de datos está vacía o cargando
-    const activeId = this.config?.activeCycleId || '';
+    const activeId = '';
     return {
       id: activeId,
       cycleId: activeId,
@@ -1233,7 +1247,7 @@ class DataStore {
         const key = `${calc.category}_${calc.groupCapitalCop}`;
         if (!map.has(key)) {
           const matchingResults = cycleUserResults.filter(
-            (r) => r.cycleCategory === calc.category && Number(r.groupCapitalCop || r.cycleCapitalCop) === Number(calc.groupCapitalCop)
+            (r) => r.cycleCategory === calc.category && Number(r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop) === Number(calc.groupCapitalCop)
           );
           const reconstructedUsers: UserProfile[] = matchingResults.map((r) => ({
             id: r.userId,
@@ -1244,7 +1258,7 @@ class DataStore {
             phone: '',
             role: 'USER',
             status: 'ACTIVE',
-            currentCapital: r.groupCapitalCop || r.currentCycleCapitalCop || r.cycleCapitalCop,
+            currentCapital: r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop,
             currency: 'COP',
             category: r.cycleCategory,
             userPercentage: r.userPercentage,
@@ -1269,8 +1283,9 @@ class DataStore {
       // groupCapitalCop pertenecen al MISMO grupo operativo.
       cycleUserResults.forEach((r) => {
         const capital = Number(
-          r.groupCapitalCop ||
-          r.cycleCapitalCop ||
+          r.currentCycleCapitalCop ??
+          r.groupCapitalCop ??
+          r.cycleCapitalCop ??
           0
         );
 
@@ -1602,7 +1617,8 @@ class DataStore {
   ): DailyGroupOperation[] {
     if (!user) return [];
 
-    const targetCycleId = (cycleId || this.getActiveCycle()?.cycleId || this.config.activeCycleId || '').trim();
+    const targetCycleId = (cycleId || this.getActiveCycle()?.cycleId || '').trim();
+    if (!targetCycleId) return [];
     const userCapital = Number(user.currentCapital || 0);
     const userCategory = user.category || (userCapital > 0 ? getCategoryForCapital(userCapital) : undefined);
     const userEmail = user.email ? user.email.toLowerCase().trim() : '';
@@ -1639,8 +1655,7 @@ class DataStore {
         if (
           targetCycleId &&
           targetCycleId !== 'ALL' &&
-          op.cycleId &&
-          op.cycleId.trim().toLowerCase() !== targetCycleId.toLowerCase()
+          op.cycleId !== targetCycleId
         ) {
           return false;
         }
@@ -1673,10 +1688,15 @@ class DataStore {
           return inAuthList; // true si está autorizado, false INMEDIATAMENTE si no lo está.
         }
 
-        // 3. OPERACIÓN GLOBAL REAL
+        // Historical recipients must not depend on today's capital/category.
+        const historical = this.getCycleById(op.cycleId)?.status === 'CLOSED';
         if (op.isPublicToActiveUsers === true) {
-          return true;
+          return !historical || this.userResults.some(result =>
+            result.cycleId === op.cycleId && result.isCycleClosed === true &&
+            [result.userUid, result.userId].some(key => !!key && keyList.includes(key.trim().toLowerCase()))
+          );
         }
+        if (historical) return false; // Legacy without an authoritative recipient: fail closed.
 
         // 4. CATEGORY LEGACY
         const targetCategory = dbUser?.category || userCategory;
@@ -2615,6 +2635,8 @@ class DataStore {
 
   private recalculateCycleMetrics() {
     this.cycles = this.cycles.map((cycle) => {
+      // Never replace historical totals with the current cohort.
+      if (cycle.status === 'CLOSED') return cycle;
       const activeUsers = this.getActiveUsers();
       const userResults = this.userResults.filter((r) => r.cycleId === cycle.cycleId);
       const groupCalcs = this.groupCalculations.filter((g) => g.cycleId === cycle.cycleId && g.status === 'CALCULATED');

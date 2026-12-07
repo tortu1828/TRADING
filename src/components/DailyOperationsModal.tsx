@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { BitacoraCategory, CategoryGroupInfo, DailyGroupOperation, MonthlyCycle, UserProfile } from '../types';
 import { dataStore } from '../lib/dataStore';
+import { useAuth } from '../context/AuthContext';
 import { formatCOP, formatUSD, formatTRM, calculateUserMonthlyResult } from '../lib/financialEngine';
 import { fetchLiveTRM } from '../lib/trmService';
 
@@ -51,6 +52,8 @@ export const DailyOperationsModal: React.FC<DailyOperationsModalProps> = ({
   adminName = 'Administrador Principal',
   initialTargetUser = null,
 }) => {
+  const { isSuperAdmin } = useAuth();
+  const deleteInFlight = React.useRef(false);
   const [activeTab, setActiveTab] = useState<'OPERATIONS' | 'INVESTORS'>('OPERATIONS');
   const [date, setDate] = useState<string>(new Date().toISOString().split('T')[0]);
   const [amountUsd, setAmountUsd] = useState<string>('');
@@ -111,6 +114,7 @@ export const DailyOperationsModal: React.FC<DailyOperationsModalProps> = ({
   if (!isOpen || !group) return null;
 
   const isClosed = cycle.status === 'CLOSED';
+  const canVoid = isSuperAdmin && cycle.status === 'OPEN' && cycle.operationalStatus === 'STARTED' && dataStore.getConfig().operationalCycleId === cycle.cycleId && !cycle.isClosing && !cycle.isStarting && !cycle.closedAt && !(Number(cycle.closureVersion || 0) > 0);
 
   const currentOpTrm =
     isClosed
@@ -555,17 +559,24 @@ export const DailyOperationsModal: React.FC<DailyOperationsModalProps> = ({
     }
   };
 
-  const handleDeleteOperation = (opId: string) => {
-    setError(null);
-    setSuccessMsg(null);
+  const handleDeleteOperation = async (opId: string) => {
+    if (!canVoid || deleteInFlight.current) return;
+    const operation = operations.find(op => op.id === opId);
+    if (!operation || !['ACTIVE', 'CONSOLIDATED'].includes(operation.status || '')) return;
+    const reason = window.prompt(`Motivo de anulación del TRADE ${operation.date} (${formatUSD(operation.amountUsd)}):`);
+    if (reason == null) return;
+    if (reason.trim().length < 3) { setError('Indica un motivo de al menos 3 caracteres.'); return; }
+    if (!window.confirm('¿Confirmas anular esta operación y recalcular los resultados afectados?')) return;
+    deleteInFlight.current = true;
+    setDeletingId(opId);
+    setError(null); setSuccessMsg(null);
     try {
-      setDeletingId(opId);
-      const res = dataStore.deleteDailyOperation(opId, adminUid, adminName);
-      setSuccessMsg(res.message);
-      setTimeout(() => setSuccessMsg(null), 3500);
+      const result = await dataStore.voidDailyOperationAsync(opId, cycle.cycleId, reason.trim());
+      setSuccessMsg(result.message);
     } catch (err: any) {
-      setError(err.message || 'Error al eliminar la operación.');
+      setError(err?.message || 'No se confirmó la anulación. Verifica el estado antes de reintentar.');
     } finally {
+      deleteInFlight.current = false;
       setDeletingId(null);
     }
   };
@@ -1174,7 +1185,7 @@ export const DailyOperationsModal: React.FC<DailyOperationsModalProps> = ({
                                       <button
                                         type="button"
                                         onClick={() => handleDeleteOperation(op.id)}
-                                        disabled={deletingId === op.id}
+                                        disabled={!canVoid || deletingId !== null || !['ACTIVE', 'CONSOLIDATED'].includes(op.status || '')}
                                         className="p-1.5 rounded-lg bg-red-950/40 border border-red-500/30 text-red-400 hover:bg-red-900/60 hover:text-red-200 transition cursor-pointer"
                                         title="Eliminar operación"
                                       >

@@ -11188,6 +11188,23 @@ exports.adminUpdateInvestorCapitalCallable = onCall(
 );
 
 
+// Carry-forward uses the final operational snapshot, not the initial capital.
+// SELF_ADMIN profile may have a legitimate independently administered capital change.
+function resolveCarryForwardCapitalForStart(profile, previousResult) {
+  const current = Number(profile.currentCapital);
+  if (profile.currentCapital == null || !Number.isSafeInteger(current) || current < 2000000) {
+    throw new HttpsError("failed-precondition", "INVALID_PROFILE_CAPITAL: Capital actual no verificable.");
+  }
+  if (!previousResult) return current;
+  const final = Number(previousResult.currentCycleCapitalCop ?? previousResult.groupCapitalCop ?? previousResult.cycleCapitalCop);
+  if (previousResult.isCycleClosed !== true || !Number.isSafeInteger(final) || final < 2000000) {
+    throw new HttpsError("failed-precondition", "INVALID_PREVIOUS_CAPITAL: Liquidación anterior no verificable.");
+  }
+  if (current === final) return final;
+  if (profile.role === "ADMIN" && profile.commissionMode === "SELF_ADMIN" && profile.participatesInTrading === true) return current;
+  throw new HttpsError("failed-precondition", "CAPITAL_RECONCILIATION_REQUIRED: El perfil no coincide con el capital operativo anterior. Conciliar antes de iniciar.");
+}
+
 exports.adminStartCycleCallable = onCall(
   {
     region: "us-central1",
@@ -11576,7 +11593,7 @@ exports.adminStartCycleCallable = onCall(
 
       for (const uid of participantUids) {
         const uProfile = userProfilesMap.get(uid);
-        if (!uProfile) continue;
+        if (!uProfile) throw new HttpsError("failed-precondition", "START_PROFILE_MISSING: Falta un perfil de la cohorte previa. Conciliar antes de iniciar.");
         if (uProfile.status && uProfile.status !== "ACTIVE") continue;
         if (!isTradingParticipantProfile(uProfile)) continue;
 
@@ -11605,7 +11622,13 @@ exports.adminStartCycleCallable = onCall(
             }
           }
 
-          const securedNextCapitalCop = Math.round(Number(req.securedNextCapitalCop || (prevRes ? prevRes.cycleCapitalCop : uProfile.currentCapital) || 0));
+          const securedNextCapitalCop = Number(req.securedNextCapitalCop);
+          const expectedProfileCapital = req.postClosureRequest === true ? Number(req.currentCapitalSnapshotCop) : securedNextCapitalCop;
+          if (req.securedNextCapitalCop == null || !Number.isSafeInteger(securedNextCapitalCop) || securedNextCapitalCop < 2000000 ||
+              !Number.isSafeInteger(expectedProfileCapital) || Number(uProfile.currentCapital) !== expectedProfileCapital ||
+              !Number.isSafeInteger(cashToAdd) || cashToAdd < 0) {
+            throw new HttpsError("failed-precondition", "REINVESTMENT_CAPITAL_RECONCILIATION_REQUIRED: Capital de la solicitud no coincide con el perfil. Conciliar antes de iniciar.");
+          }
           finalCapitalCop = securedNextCapitalCop + cashToAdd;
           const profitAppliedCop = Math.round(Number(req.profitAppliedCop || 0));
           finalIncreaseAppliedCop = profitAppliedCop + cashToAdd;
@@ -11626,13 +11649,11 @@ exports.adminStartCycleCallable = onCall(
               updatedAt: nowIso,
             },
           });
-        } else if (prevRes) {
-          finalCapitalCop = Number(prevRes.cycleCapitalCop || 0);
         } else {
-          finalCapitalCop = Number(uProfile.currentCapital || 0);
+          finalCapitalCop = resolveCarryForwardCapitalForStart(uProfile, prevRes);
         }
 
-        if (finalCapitalCop < 2000000) {
+        if (!Number.isSafeInteger(finalCapitalCop) || finalCapitalCop < 2000000) {
           await safelyReleaseStartLock();
           throw new HttpsError(
             "failed-precondition",
@@ -11658,6 +11679,8 @@ exports.adminStartCycleCallable = onCall(
             cycleCapitalCop: finalCapitalCop,
             initialCycleCapitalCop: finalCapitalCop,
             currentCycleCapitalCop: finalCapitalCop,
+            openingCapitalSource: req ? "APPROVED_REINVESTMENT" : prevRes && Number(uProfile.currentCapital) !== Number(prevRes.currentCycleCapitalCop ?? prevRes.groupCapitalCop ?? prevRes.cycleCapitalCop) ? "SELF_ADMIN_PROFILE" : prevRes ? "RECONCILED_PREVIOUS_OPERATIONAL" : "NEW_PROFILE",
+            previousOperationalCapitalCop: prevRes ? Number(prevRes.currentCycleCapitalCop ?? prevRes.groupCapitalCop ?? prevRes.cycleCapitalCop) : null,
             cycleCategory: finalCategory,
             initialCycleCategory: finalCategory,
             groupCapitalCop: finalCapitalCop,
@@ -11725,6 +11748,23 @@ exports.adminStartCycleCallable = onCall(
         }
         if (Number(cData.cohortVersion || 1) !== expectedCohortVersion) {
           throw new Error("COHORT_CHANGED_RETRY_START");
+        }
+
+        // Validate the same profile snapshots used to compute opening capital.
+        // All reads precede writes; Firestore retries on concurrent changes.
+        const profilesToCheck = Array.from(userProfilesMap.values());
+        if (profilesToCheck.length > 0) {
+          const freshProfiles = await transaction.getAll(...profilesToCheck.map(profile => profile.ref));
+          for (let i = 0; i < freshProfiles.length; i++) {
+            const fresh = freshProfiles[i];
+            const profile = profilesToCheck.find(item => item.ref.path === fresh.ref.path);
+            if (!profile || !fresh.exists) throw new HttpsError("failed-precondition", "START_PROFILE_CHANGED: Perfil desapareció durante inicio.");
+            const actual = fresh.data() || {};
+            const fields = ["currentCapital", "status", "role", "commissionMode", "participatesInTrading", "category", "userPercentage", "adminPercentage"];
+            if (fields.some(field => actual[field] !== profile[field])) {
+              throw new HttpsError("failed-precondition", "START_PROFILE_CHANGED: Un perfil cambió durante el inicio. Revisar y reintentar.");
+            }
+          }
         }
 
         // ESCRITURA 1: Actualizar ciclo a STARTED

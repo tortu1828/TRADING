@@ -99,8 +99,50 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
     return () => unsub();
   }, []);
 
+  const [historyCycleId, setHistoryCycleId] = useState('');
   const cycles = dataStore.getCycles();
-  const currentCycle = dataStore.getActiveCycle() || cycles[0];
+  const operational = dataStore.getCycleById(dataStore.getConfig().operationalCycleId || '');
+  const selectedHistory = cycles.find(c => c.cycleId === historyCycleId && c.status === 'CLOSED');
+  const currentCycle = selectedHistory || (operational && operational.status !== 'CLOSED' && operational.operationalStatus === 'STARTED' ? operational : dataStore.getLatestClosedCycle());
+  const cycleSelector = (
+    <label className="flex items-center gap-2 text-sm text-slate-300">
+      Período de bitácoras
+      <select aria-label="Período de bitácoras" className="bg-slate-950 border border-slate-700 rounded-lg p-2" value={selectedHistory?.cycleId || ''} onChange={e => setHistoryCycleId(e.target.value)}>
+        <option value="">{operational && operational.status !== 'CLOSED' ? 'Ciclo operativo actual' : 'Último ciclo cerrado'}</option>
+        {cycles.filter(c => c.status === 'CLOSED').slice().reverse().map(c => <option key={c.cycleId} value={c.cycleId}>{c.name}</option>)}
+      </select>
+    </label>
+  );
+
+  // Closed cycles are a dedicated read-only archive. No active-cohort filtering,
+  // no current split/TRM, no actions that mutate the closed period.
+  if (currentCycle?.status === 'CLOSED') {
+    const ops = dataStore.getDailyOperations(currentCycle.cycleId);
+    const results = dataStore.getUserResults(currentCycle.cycleId).filter(r => r.isCycleClosed === true);
+    const summary = dataStore.getFinancialSummaries().find(s => s.cycleId === currentCycle.cycleId);
+    const filtered = ops.filter(op => (selectedCategory === 'ALL' || op.category === selectedCategory) &&
+      `${op.date} ${op.category} ${op.groupCapitalCop} ${op.notes || ''}`.toLowerCase().includes(searchQuery.toLowerCase()));
+    const totalCapital = summary?.currentManagedCapitalCop ?? results.reduce((n, r) => n + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0);
+    return <div className="space-y-5 text-slate-200">
+      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+        <h1 className="text-xl font-bold">Bitácoras históricas · {currentCycle.name}</h1>
+        {cycleSelector}
+        <p className="text-xs text-amber-300">Ciclo cerrado · Solo lectura. Se conserva el período operativo, aunque la fecha de una operación o del cierre corresponda a otro mes.</p>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+          <div>TRADES registrados <strong className="block text-lg">{ops.length}</strong></div>
+          <div>Capital operativo al cierre <strong className="block">{formatCOP(totalCapital)}</strong></div>
+          <div>Ganancias liquidadas <strong className="block">{summary ? formatCOP(summary.totalUsersProfitCop) : 'Resumen no disponible'}</strong></div>
+          <div>Comisión administrativa <strong className="block">{summary ? formatCOP(summary.totalAdminCommissionCop) : 'Resumen no disponible'}</strong></div>
+        </div>
+      </div>
+      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4 space-y-3">
+        <h2 className="font-bold">Historial completo de TRADES ({filtered.length} de {ops.length})</h2>
+        <div className="flex flex-wrap gap-2"><select aria-label="Filtrar bitácora" className="bg-slate-950 border border-slate-700 rounded p-2" value={selectedCategory} onChange={e => setSelectedCategory(e.target.value as BitacoraCategory | 'ALL')}><option value="ALL">Todas</option><option>AZUL</option><option>VERDE</option><option>NEGRA</option></select><input aria-label="Buscar operación" className="bg-slate-950 border border-slate-700 rounded p-2" placeholder="Fecha, capital o detalle" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} /></div>
+        <div className="overflow-x-auto"><table className="w-full text-xs text-left"><thead><tr className="text-slate-400 border-b border-slate-700"><th className="p-2">Fecha</th><th className="p-2">Bitácora</th><th className="p-2">Capital del trade</th><th className="p-2">USD</th><th className="p-2">COP registrado</th><th className="p-2">Detalle</th></tr></thead><tbody className="divide-y divide-slate-800">{filtered.map(op => <tr key={op.id}><td className="p-2">{op.date}</td><td className="p-2">{op.category}</td><td className="p-2">{formatCOP(op.groupCapitalCop)}</td><td className="p-2">{formatUSD(op.amountUsd)}</td><td className="p-2">{op.grossCop != null && Number.isFinite(Number(op.grossCop)) ? formatCOP(Number(op.grossCop)) : 'No disponible'}</td><td className="p-2">{op.notes || '—'}</td></tr>)}</tbody></table></div>
+      </div>
+      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4 space-y-3"><h2 className="font-bold">Liquidaciones definitivas ({results.length})</h2><div className="overflow-x-auto"><table className="w-full text-xs text-left"><thead><tr className="border-b border-slate-700 text-slate-400"><th className="p-2">Inversionista</th><th className="p-2">Capital inicial</th><th className="p-2">Capital operativo al cierre</th><th className="p-2">Ganancia oficial</th><th className="p-2">Comisión oficial</th></tr></thead><tbody className="divide-y divide-slate-800">{results.map(result => <tr key={result.id}><td className="p-2">{result.userName} · {result.userCode}</td><td className="p-2">{formatCOP(result.initialCycleCapitalCop ?? result.cycleCapitalCop)}</td><td className="p-2">{formatCOP(result.currentCycleCapitalCop ?? result.groupCapitalCop ?? result.cycleCapitalCop)}</td><td className="p-2">{formatCOP(result.userProfitCop)}</td><td className="p-2">{formatCOP(result.adminCommissionCop)}</td></tr>)}</tbody></table></div></div>
+    </div>;
+  }
 
   if (!currentCycle) {
     return (
@@ -869,12 +911,13 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                   </span>
                 </h1>
                 <p className="text-xs text-slate-400">
-                  Ciclo Activo:{' '}
+                  Ciclo operativo:{' '}
                   <span className="font-bold text-slate-200">{currentCycle.name}</span> • TRM Oficial:{' '}
                   <span className="font-mono font-bold text-emerald-400">{formatTRM(trm)} COP</span>
                 </p>
               </div>
             </div>
+            {cycleSelector}
             <p className="text-xs text-slate-400 max-w-3xl leading-relaxed pt-1">
               Organización ordenada de grupos de capital exacto. Despliega cualquier grupo (individual o multicuenta) para registrar los trades diarios en USD, consultar los beneficiarios y sincronizar automáticamente el Cierre Mensual.
             </p>

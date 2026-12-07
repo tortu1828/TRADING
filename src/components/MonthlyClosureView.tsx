@@ -140,6 +140,8 @@ export function reconcileActiveCycleResults(
 
 export const MonthlyClosureView: React.FC<MonthlyClosureViewProps> = ({ onNavigate }) => {
   const { currentUser, isSuperAdmin } = useAuth();
+  const [, setRefreshTick] = useState(0);
+  React.useEffect(() => dataStore.subscribe(() => setRefreshTick(t => t + 1)), []);
   const activeCycle = dataStore.getActiveCycle();
   const allCycles = dataStore.getCycles();
   const activeUsers = dataStore.getActiveUsers();
@@ -150,7 +152,8 @@ export const MonthlyClosureView: React.FC<MonthlyClosureViewProps> = ({ onNaviga
   // Sub-pestañas: Cierre del ciclo vs Preparación del Próximo Ciclo vs Informes Oficiales (exclusivo SuperAdmin)
   const [activeSubTab, setActiveSubTab] = useState<'closure' | 'preparation' | 'reports'>('closure');
 
-  const [selectedCycleId, setSelectedCycleId] = useState<string>(activeCycle.cycleId);
+  const [explicitCycleId, setSelectedCycleId] = useState<string>('');
+  const selectedCycleId = explicitCycleId && dataStore.getCycleById(explicitCycleId) ? explicitCycleId : activeCycle.cycleId;
   const currentCycle = dataStore.getCycleById(selectedCycleId) || activeCycle;
   const isClosed = currentCycle.status === 'CLOSED';
   const usesFrozenCycleSnapshot =
@@ -315,8 +318,10 @@ export const MonthlyClosureView: React.FC<MonthlyClosureViewProps> = ({ onNaviga
   // Si está CERRADO usa los agregados históricos o el consolidado snapshot.
   // Si está ACTIVO calcula estrictamente sobre los usuarios actualmente elegibles.
   const totalManagedCapital = isClosed
-    ? (currentCycle.totalManagedCapital || userResults.reduce((sum, r) => sum + (r.cycleCapitalCop || r.groupCapitalCop || 0), 0))
-    : eligibleActiveUsers.reduce((sum, u) => sum + (u.currentCapital || 0), 0);
+    ? (dataStore.getFinancialSummaries().find(s => s.cycleId === selectedCycleId)?.currentManagedCapitalCop ?? userResults.reduce((sum, r) => sum + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0))
+    : currentCycle.operationalStatus === 'STARTED'
+      ? rawUserResults.reduce((sum, r) => sum + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0)
+      : eligibleActiveUsers.reduce((sum, u) => sum + (u.currentCapital || 0), 0);
   const totalUsdOperated = isClosed
     ? (currentCycle.totalGrossUsd || userResults.reduce((sum, r) => sum + (r.totalUsdOperated || 0), 0))
     : userResults.reduce((sum, r) => sum + (r.totalUsdOperated || 0), 0);
