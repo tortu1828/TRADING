@@ -34,7 +34,7 @@ import {
   Edit,
   FolderOpen,
 } from 'lucide-react';
-import { BitacoraCategory, CategoryGroupInfo, DailyGroupOperation, MonthlyCycle, UserProfile } from '../types';
+import { BitacoraCategory, CategoryGroupInfo, DailyGroupOperation, MonthlyCycle, UserProfile, CycleUserResult } from '../types';
 import { dataStore } from '../lib/dataStore';
 import {
   formatCOP,
@@ -53,7 +53,7 @@ interface AdminBitacoraViewProps {
   onNavigate?: (tab: string) => void;
 }
 
-export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate }) => {
+const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle: MonthlyCycle }> = ({ onNavigate, currentCycle }) => {
   const { currentUser, isSuperAdmin } = useAuth();
   const [selectedCategory, setSelectedCategory] = useState<BitacoraCategory | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -89,70 +89,6 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
   const [dryRunResult, setDryRunResult] = useState<any>(null);
   const [purgeConfirmationInput, setPurgeConfirmationInput] = useState<string>('');
   const [purgeError, setPurgeError] = useState<string | null>(null);
-
-  // Re-render listener for real-time Firestore sync
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const unsub = dataStore.subscribe(() => {
-      setTick((prev) => prev + 1);
-    });
-    return () => unsub();
-  }, []);
-
-  const [historyCycleId, setHistoryCycleId] = useState('');
-  const cycles = dataStore.getCycles();
-  const operational = dataStore.getCycleById(dataStore.getConfig().operationalCycleId || '');
-  const selectedHistory = cycles.find(c => c.cycleId === historyCycleId && c.status === 'CLOSED');
-  const currentCycle = selectedHistory || (operational && operational.status !== 'CLOSED' && operational.operationalStatus === 'STARTED' ? operational : dataStore.getLatestClosedCycle());
-  const cycleSelector = (
-    <label className="flex items-center gap-2 text-sm text-slate-300">
-      Período de bitácoras
-      <select aria-label="Período de bitácoras" className="bg-slate-950 border border-slate-700 rounded-lg p-2" value={selectedHistory?.cycleId || ''} onChange={e => setHistoryCycleId(e.target.value)}>
-        <option value="">{operational && operational.status !== 'CLOSED' ? 'Ciclo operativo actual' : 'Último ciclo cerrado'}</option>
-        {cycles.filter(c => c.status === 'CLOSED').slice().reverse().map(c => <option key={c.cycleId} value={c.cycleId}>{c.name}</option>)}
-      </select>
-    </label>
-  );
-
-  // Closed cycles are a dedicated read-only archive. No active-cohort filtering,
-  // no current split/TRM, no actions that mutate the closed period.
-  if (currentCycle?.status === 'CLOSED') {
-    const ops = dataStore.getDailyOperations(currentCycle.cycleId);
-    const results = dataStore.getUserResults(currentCycle.cycleId).filter(r => r.isCycleClosed === true);
-    const summary = dataStore.getFinancialSummaries().find(s => s.cycleId === currentCycle.cycleId);
-    const filtered = ops.filter(op => (selectedCategory === 'ALL' || op.category === selectedCategory) &&
-      `${op.date} ${op.category} ${op.groupCapitalCop} ${op.notes || ''}`.toLowerCase().includes(searchQuery.toLowerCase()));
-    const totalCapital = summary?.currentManagedCapitalCop ?? results.reduce((n, r) => n + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0);
-    return <div className="space-y-5 text-slate-200">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
-        <h1 className="text-xl font-bold">Bitácoras históricas · {currentCycle.name}</h1>
-        {cycleSelector}
-        <p className="text-xs text-amber-300">Ciclo cerrado · Solo lectura. Se conserva el período operativo, aunque la fecha de una operación o del cierre corresponda a otro mes.</p>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
-          <div>TRADES registrados <strong className="block text-lg">{ops.length}</strong></div>
-          <div>Capital operativo al cierre <strong className="block">{formatCOP(totalCapital)}</strong></div>
-          <div>Ganancias liquidadas <strong className="block">{summary ? formatCOP(summary.totalUsersProfitCop) : 'Resumen no disponible'}</strong></div>
-          <div>Comisión administrativa <strong className="block">{summary ? formatCOP(summary.totalAdminCommissionCop) : 'Resumen no disponible'}</strong></div>
-        </div>
-      </div>
-      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4 space-y-3">
-        <h2 className="font-bold">Historial completo de TRADES ({filtered.length} de {ops.length})</h2>
-        <div className="flex flex-wrap gap-2"><select aria-label="Filtrar bitácora" className="bg-slate-950 border border-slate-700 rounded p-2" value={selectedCategory} onChange={e => setSelectedCategory(e.target.value as BitacoraCategory | 'ALL')}><option value="ALL">Todas</option><option>AZUL</option><option>VERDE</option><option>NEGRA</option></select><input aria-label="Buscar operación" className="bg-slate-950 border border-slate-700 rounded p-2" placeholder="Fecha, capital o detalle" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} /></div>
-        <div className="overflow-x-auto"><table className="w-full text-xs text-left"><thead><tr className="text-slate-400 border-b border-slate-700"><th className="p-2">Fecha</th><th className="p-2">Bitácora</th><th className="p-2">Capital del trade</th><th className="p-2">USD</th><th className="p-2">COP registrado</th><th className="p-2">Detalle</th></tr></thead><tbody className="divide-y divide-slate-800">{filtered.map(op => <tr key={op.id}><td className="p-2">{op.date}</td><td className="p-2">{op.category}</td><td className="p-2">{formatCOP(op.groupCapitalCop)}</td><td className="p-2">{formatUSD(op.amountUsd)}</td><td className="p-2">{op.grossCop != null && Number.isFinite(Number(op.grossCop)) ? formatCOP(Number(op.grossCop)) : 'No disponible'}</td><td className="p-2">{op.notes || '—'}</td></tr>)}</tbody></table></div>
-      </div>
-      <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4 space-y-3"><h2 className="font-bold">Liquidaciones definitivas ({results.length})</h2><div className="overflow-x-auto"><table className="w-full text-xs text-left"><thead><tr className="border-b border-slate-700 text-slate-400"><th className="p-2">Inversionista</th><th className="p-2">Capital inicial</th><th className="p-2">Capital operativo al cierre</th><th className="p-2">Ganancia oficial</th><th className="p-2">Comisión oficial</th></tr></thead><tbody className="divide-y divide-slate-800">{results.map(result => <tr key={result.id}><td className="p-2">{result.userName} · {result.userCode}</td><td className="p-2">{formatCOP(result.initialCycleCapitalCop ?? result.cycleCapitalCop)}</td><td className="p-2">{formatCOP(result.currentCycleCapitalCop ?? result.groupCapitalCop ?? result.cycleCapitalCop)}</td><td className="p-2">{formatCOP(result.userProfitCop)}</td><td className="p-2">{formatCOP(result.adminCommissionCop)}</td></tr>)}</tbody></table></div></div>
-    </div>;
-  }
-
-  if (!currentCycle) {
-    return (
-      <div className="p-8 text-center text-slate-400">
-        <Activity className="w-12 h-12 mx-auto text-slate-600 mb-3" />
-        <p className="text-base font-bold text-slate-200">No hay ciclos de liquidación configurados.</p>
-        <p className="text-xs text-slate-500 mt-1">Crea o inicializa un ciclo para gestionar las bitácoras.</p>
-      </div>
-    );
-  }
 
   const isClosed = currentCycle.status === 'CLOSED';
   const config = dataStore.getConfig();
@@ -219,7 +155,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
     // jam?s reconstruir con una TRM inventada.
     return 0;
   };
-  const hasOperationalCycle = !!config.operationalCycleId;
+  const hasOperationalCycle = isOperationalBitacoraCycle(currentCycle, config.operationalCycleId);
   const canVoidTrades = isSuperAdmin && currentCycle.status === 'OPEN' &&
     currentCycle.operationalStatus === 'STARTED' && config.operationalCycleId === currentCycle.cycleId &&
     !currentCycle.isClosing && !currentCycle.isStarting && !currentCycle.closedAt &&
@@ -559,18 +495,11 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
     );
 
 
-  const totalOperationsCount =
-    dataStore.getDailyOperations(currentCycle.cycleId).length;
-
-  const totalUsdAcrossGroups =
-    operatedUsersList.reduce(
-      (sum, item) => sum + item.usdOperatedGroup,
-      0
-    );
-
+  const cycleOperations = dataStore.getDailyOperations(currentCycle.cycleId);
+  const totalOperationsCount = cycleOperations.length;
+  const totalUsdAcrossGroups = cycleOperations.reduce((sum, op) => sum + Number(op.amountUsd || 0), 0);
   const totalInvestorsInGroups = allGroups.reduce((acc, g) => acc + g.users.length, 0);
-  const totalGrossCopGenerated =
-    globalActiveGrossCopTotal;
+  const totalGrossCopGenerated = cycleUserResults.reduce((sum, result) => sum + Number(result.totalGrossCop || 0), 0);
 
   // Handlers para purga de datos de prueba (SuperAdmin)
   const handleOpenPurgeModal = async () => {
@@ -917,7 +846,6 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                 </p>
               </div>
             </div>
-            {cycleSelector}
             <p className="text-xs text-slate-400 max-w-3xl leading-relaxed pt-1">
               Organización ordenada de grupos de capital exacto. Despliega cualquier grupo (individual o multicuenta) para registrar los trades diarios en USD, consultar los beneficiarios y sincronizar automáticamente el Cierre Mensual.
             </p>
@@ -1034,14 +962,14 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
           </div>
 
           <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
-            <span className="text-[10px] text-slate-500 block uppercase font-bold">Total USD Acumulado Grupo</span>
+            <span className="text-[10px] text-slate-500 block uppercase font-bold">USD acumulado de TRADES</span>
             <span className="text-base font-extrabold text-emerald-400 flex items-center gap-1.5 mt-0.5">
               <DollarSign className="w-4 h-4" /> {formatUSD(totalUsdAcrossGroups)}
             </span>
           </div>
 
           <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800/80">
-            <span className="text-[10px] text-slate-500 block uppercase font-bold">Rendimiento Bruto COP</span>
+            <span className="text-[10px] text-slate-500 block uppercase font-bold">Bruto COP acumulado del ciclo</span>
             <span className="text-base font-extrabold text-slate-200 flex items-center gap-1.5 mt-0.5">
               {formatCOP(totalGrossCopGenerated)}
             </span>
@@ -1055,6 +983,8 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
           </div>
         </div>
       </div>
+
+      <SelfAdminTradingCards results={cycleUserResults} mode="operational" />
 
       {/* Category Selection Cards / Tabs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -1423,7 +1353,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                         {isIndividual && singleUser ? (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-950/80 border border-blue-500/30 text-blue-300 flex items-center gap-1">
                             <User className="w-3 h-3" />
-                            <span>Individual: {singleUser.fullName}</span>
+                            <span>Individual: {singleUser.fullName}{isSelfAdminParticipant(singleUser, dataStore.getUsers(), cycleUserResults) ? " · SuperAdmin inversionista" : ""}</span>
                           </span>
                         ) : users.length > 1 ? (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1">
@@ -1470,7 +1400,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                       </span>
                     </div>
                     <div>
-                      <span className="text-[10px] text-emerald-500/80 block font-semibold">Ganancia Cliente:</span>
+                      <span className="text-[10px] text-emerald-500/80 block font-semibold">Ganancia Participante:</span>
                       <span className="text-sm font-bold text-emerald-400">
                         {formatCOP(totalGroupProfitCop)}
                       </span>
@@ -1554,7 +1484,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                                 <th className="py-2.5 px-3">Capital Base</th>
                                 <th className="py-2.5 px-3">USD Acum. Ciclo</th>
                                 <th className="py-2.5 px-3">Bruto Acum. Ciclo</th>
-                                <th className="py-2.5 px-3">Ganancia Cliente</th>
+                                <th className="py-2.5 px-3">Ganancia Participante</th>
                                 <th className="py-2.5 px-3">Comisión Admin</th>
                                 <th className="py-2.5 px-3 text-center">Estado</th>
                               </tr>
@@ -1573,6 +1503,7 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
                                         <div>
                                           <span className="font-bold text-slate-200 block text-xs">
                                             {user.fullName}
+                                            {isSelfAdminParticipant(user, dataStore.getUsers(), cycleUserResults) && <span className="ml-2 text-[10px] text-amber-300">SuperAdmin · Inversionista</span>}
                                           </span>
                                           <span className="text-[10px] text-slate-400 font-mono">
                                             {user.userCode} {user.documentId ? `• CC ${user.documentId}` : ''}
@@ -1937,19 +1868,19 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
 
                 <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
                   <div className="text-[10px] uppercase font-bold text-slate-400 flex items-center gap-1">
-                    <DollarSign className="w-3.5 h-3.5 text-slate-300" /> Total COP Bruto
+                    <DollarSign className="w-3.5 h-3.5 text-slate-300" /> COP bruto de destinatarios a notificar
                   </div>
                   <div className="text-lg font-black text-slate-100 font-mono">
                     {formatCOP(globalActiveGrossCopTotal)}
                   </div>
                   <div className="text-[10px] text-slate-500">
-                    Suma total generada
+                    Suma de la vista previa de notificaciones
                   </div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-950 border border-emerald-900/40 bg-emerald-950/10 space-y-1">
                   <div className="text-[10px] uppercase font-bold text-emerald-400 flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> Ganancia Clientes COP
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> Ganancia destinatarios COP
                   </div>
                   <div className="text-lg font-black text-emerald-400 font-mono">
                     {formatCOP(totalClientProfitCopGlobal)}
@@ -2260,4 +2191,181 @@ export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate
       )}
     </div>
   );
+};
+
+
+// The operating cycle is never inferred from a historical fallback.
+function isOperationalBitacoraCycle(cycle: MonthlyCycle | undefined, operationalId: string | null | undefined): cycle is MonthlyCycle {
+  return !!cycle && !!operationalId && cycle.cycleId === operationalId &&
+    (cycle.status === 'OPEN' || cycle.status === 'REOPENED') &&
+    cycle.operationalStatus === 'STARTED' && !cycle.isClosing && !cycle.isStarting;
+}
+
+function isSelfAdminProfile(user: UserProfile): boolean {
+  return user.role === 'ADMIN' && user.participatesInTrading === true && user.commissionMode === 'SELF_ADMIN';
+}
+
+type FinancialIdentity = { id?: string; uid?: string; userId?: string; userUid?: string; userCode?: string };
+type ParticipantSnapshot = CycleUserResult & { participantRole?: string; commissionMode?: string; participatesInTrading?: boolean };
+
+// Match exact identifiers, never the name or a guessed capital. Do not treat an ADM prefix as authorization.
+function matchesFinancialIdentity(a: FinancialIdentity, b: FinancialIdentity): boolean {
+  const ids = [a.uid, a.userUid, a.userId, a.id].filter(Boolean);
+  const otherIds = [b.uid, b.userUid, b.userId, b.id].filter(Boolean);
+  if (ids.some(id => otherIds.includes(id))) return true;
+  return false;
+}
+
+function uniqueFinancialMatch<T extends FinancialIdentity>(identity: FinancialIdentity, candidates: T[]): T | undefined {
+  const exact = candidates.filter(candidate => matchesFinancialIdentity(identity, candidate));
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1 || !identity.userCode) return undefined;
+  const code = candidates.filter(candidate => candidate.userCode && candidate.userCode === identity.userCode);
+  return code.length === 1 ? code[0] : undefined;
+}
+
+function isSelfAdminResult(result: CycleUserResult, profiles: UserProfile[]): boolean {
+  const snapshot = result as ParticipantSnapshot;
+  if (snapshot.commissionMode === 'SELF_ADMIN' && snapshot.participantRole === 'ADMIN') return true;
+  if ((snapshot.commissionMode && snapshot.commissionMode !== 'SELF_ADMIN') ||
+      (snapshot.participantRole && snapshot.participantRole !== 'ADMIN')) return false;
+  const profile = uniqueFinancialMatch(result, profiles);
+  return !!profile && isSelfAdminProfile(profile);
+}
+
+function isSelfAdminParticipant(user: UserProfile, profiles: UserProfile[], results: CycleUserResult[]): boolean {
+  const result = uniqueFinancialMatch(user, results);
+  return result ? isSelfAdminResult(result, profiles) : isSelfAdminProfile(user);
+}
+
+function groupHistoricalBitacoras(ops: DailyGroupOperation[], results: CycleUserResult[]) {
+  type HistoricalGroup = { category: BitacoraCategory; capital: number; ops: DailyGroupOperation[]; results: CycleUserResult[] };
+  const groups = new Map<string, HistoricalGroup>();
+  const ensure = (category: BitacoraCategory, capital: number) => {
+    const key = `${category}_${capital}`;
+    if (!groups.has(key)) groups.set(key, { category, capital, ops: [], results: [] });
+    return groups.get(key)!;
+  };
+  ops.forEach(op => ensure(op.category, Number(op.groupCapitalCop)).ops.push(op));
+  results.forEach(result => ensure(result.cycleCategory, Number(result.currentCycleCapitalCop ?? result.groupCapitalCop ?? result.cycleCapitalCop)).results.push(result));
+  const order = { AZUL: 0, VERDE: 1, NEGRA: 2 };
+  return Array.from(groups.values()).sort((a, b) => order[a.category] - order[b.category] || a.capital - b.capital);
+}
+
+const BITACORA_CATEGORIES: BitacoraCategory[] = ['AZUL', 'VERDE', 'NEGRA'];
+const categoryStyle = (category: BitacoraCategory) => category === 'AZUL' ? 'text-blue-300 border-blue-500/30 bg-blue-950/40' : category === 'VERDE' ? 'text-emerald-300 border-emerald-500/30 bg-emerald-950/40' : 'text-slate-200 border-slate-600 bg-slate-950/60';
+const savedCop = (value: number | null | undefined) => value != null && Number.isFinite(Number(value)) ? formatCOP(Number(value)) : 'No disponible';
+
+const SelfAdminTradingCards: React.FC<{results: CycleUserResult[]; mode: 'historical' | 'operational' | 'preview'}> = ({ results, mode }) => {
+  const profiles = dataStore.getUsers();
+  const activeProfiles = dataStore.getActiveUsers().filter(isSelfAdminProfile);
+  const lastClosed = mode === 'preview' ? dataStore.getLatestClosedCycle() : undefined;
+  const lastClosedResults = lastClosed ? dataStore.getUserResults(lastClosed.cycleId).filter(r => r.isCycleClosed === true) : [];
+  // Closed results are read exclusively from the selected cycle. Current capital is never a historical substitute.
+  const rows = mode === 'preview' ? activeProfiles.map(profile => ({ profile, result: undefined as CycleUserResult | undefined })) :
+    results.filter(result => isSelfAdminResult(result, profiles)).map(result => ({ result, profile: uniqueFinancialMatch(result, profiles) }));
+  if (!rows.length) return <div className="rounded-2xl border border-slate-800 bg-slate-900 p-4 text-xs text-slate-400">SuperAdmin inversionista: {mode === 'preview' ? 'no hay un perfil participante activo identificado.' : 'no hay una liquidación individual de SuperAdmin identificada en este ciclo.'}</div>;
+  return <div className="space-y-3">{rows.map(({ profile, result }) => <section key={result?.id || profile?.id} className="rounded-2xl border border-amber-500/30 bg-slate-900 p-4 space-y-3">
+    <h2 className="font-bold text-amber-200">SuperAdmin · Inversionista <span className="text-xs font-normal text-slate-400">{result?.userName || profile?.fullName}</span></h2>
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs text-slate-400">
+      <div>{mode === 'historical' ? 'Capital operativo al cierre' : mode === 'operational' ? 'Capital operativo del ciclo' : 'Capital vigente del perfil'}<strong className="block text-base text-slate-100">{savedCop(result ? result.currentCycleCapitalCop ?? result.groupCapitalCop ?? result.cycleCapitalCop : profile?.currentCapital)}</strong></div>
+      {result && <div>Capital inicial del ciclo<strong className="block text-base text-slate-100">{savedCop(result.initialCycleCapitalCop ?? result.cycleCapitalCop)}</strong></div>}
+      <div>{mode === 'historical' ? 'Ganancia propia liquidada' : 'Ganancia propia del ciclo'}<strong className="block text-base text-emerald-300">{result ? savedCop(result.userProfitCop) : 'Sin ciclo iniciado'}</strong></div>
+      <div>Comisión sobre sus propias operaciones<strong className="block text-base text-slate-100">{result ? savedCop(result.adminCommissionCop) : 'No aplica todavía'}</strong></div>
+      {mode === 'preview' && profile && lastClosed && <div>Ganancia propia último cierre ({lastClosed.name})<strong className="block text-base text-emerald-300">{savedCop(uniqueFinancialMatch(profile, lastClosedResults)?.userProfitCop)}</strong></div>}
+      {mode === 'historical' && profile && <div>Capital vigente del perfil (no histórico)<strong className="block text-base text-slate-100">{savedCop(profile.currentCapital)}</strong></div>}
+    </div>
+    <p className="text-[11px] text-slate-400">La ganancia de su inversión es independiente de las comisiones administrativas de los demás inversionistas. No se suman nuevamente a los totales.</p>
+  </section>)}</div>;
+};
+
+// Preview only: the current roster is visible while the next cycle is absent or PREPARING.
+// No modal, no callable, no historical fallback and no fabricated zero profits.
+const PreparingBitacoraPreview: React.FC<AdminBitacoraViewProps & { preparing?: MonthlyCycle; blocked?: MonthlyCycle }> = ({ onNavigate, preparing, blocked }) => {
+  const [category, setCategory] = useState<BitacoraCategory | 'ALL'>('ALL');
+  const [query, setQuery] = useState('');
+  const users = dataStore.getActiveUsers();
+  const groups = new Map<string, {category: BitacoraCategory; capital: number; users: UserProfile[]}>();
+  users.forEach(user => {
+    const capital = Number(user.currentCapital);
+    const cat = user.category || getCategoryForCapital(capital);
+    const key = `${cat}_${capital}`;
+    if (!groups.has(key)) groups.set(key, {category: cat, capital, users: []});
+    groups.get(key)!.users.push(user);
+  });
+  const list = Array.from(groups.values()).sort((a,b) => a.capital-b.capital);
+  const q = query.trim().toLowerCase();
+  return <div className="space-y-4">
+    <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+      <h1 className="text-xl font-black text-slate-100">Bitácoras de Trading Diarias</h1>
+      <p className="text-sm text-amber-200">{blocked?.isClosing ? `${blocked.name} · Cierre en curso.` : blocked?.isStarting || preparing?.isStarting ? 'Inicio de ciclo en curso.' : preparing ? `${preparing.name} · En preparación.` : 'No hay un ciclo operativo iniciado en este momento.'} El registro, la importación, el cierre diario y la anulación de TRADES están bloqueados.</p>
+      <p className="text-xs text-slate-400">Vista previa de los perfiles financieros activos y sus capitales vigentes. No son capitales de apertura definitivos: se confirmarán al iniciar el nuevo ciclo. El historial de ganancias está en la otra pestaña.</p>
+      <div className="flex flex-wrap gap-2"><button disabled className="rounded-xl bg-blue-600/30 px-3 py-2 text-xs text-slate-400 cursor-not-allowed">Nuevo Trade / Grupo</button><button disabled className="rounded-xl bg-slate-800 px-3 py-2 text-xs text-slate-400 cursor-not-allowed">Importar Excel</button>{onNavigate && <button type="button" onClick={() => onNavigate('monthly_closure')} className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950">Ir al Cierre Mensual</button>}</div>
+    </div>
+    <SelfAdminTradingCards results={[]} mode="preview" />
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">{(['ALL', ...BITACORA_CATEGORIES] as const).map(cat => {
+      const selected = list.filter(group => cat === 'ALL' || group.category === cat);
+      return <button key={cat} type="button" onClick={() => setCategory(cat)} aria-pressed={category === cat} className={`rounded-2xl border p-4 text-left ${cat === 'ALL' ? 'bg-slate-900 border-slate-700 text-slate-100' : categoryStyle(cat)} ${category === cat ? 'ring-2 ring-blue-500' : ''}`}><strong className="block text-sm">{cat === 'ALL' ? 'Todas las Bitácoras' : `Bitácora ${cat}`}</strong><span className="block text-xs mt-2">{selected.length} grupos · {selected.reduce((n,g) => n+g.users.length,0)} inv.</span></button>;
+    })}</div>
+    <input aria-label="Buscar grupo o inversionista" className="w-full rounded-xl bg-slate-950 border border-slate-700 p-3 text-sm" placeholder="Buscar capital o inversionista" value={query} onChange={e => setQuery(e.target.value)} />
+    {list.filter(g => (category === 'ALL' || g.category === category) && (!q || `${g.capital} ${formatCOP(g.capital)} ${g.users.map(u=>`${u.fullName} ${u.userCode}`).join(' ')}`.toLowerCase().includes(q))).map(g => <details key={`${g.category}_${g.capital}`} className="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+      <summary className="cursor-pointer list-none flex flex-wrap items-center gap-3"><span className={`rounded-full border px-2 py-1 text-xs ${categoryStyle(g.category)}`}>Bitácora {g.category}</span><strong className="font-mono text-slate-100">{savedCop(g.capital)}</strong><span className="text-xs text-slate-400">{g.users.length} inversionistas</span><span className="ml-auto text-xs text-slate-400">Ver detalles <ChevronDown className="inline w-4 h-4" /></span></summary>
+      <div className="mt-3 space-y-2">{g.users.map(u => <div key={u.id} className="flex justify-between gap-3 border-t border-slate-800 py-2 text-xs"><span>{u.fullName} · {u.userCode}{isSelfAdminProfile(u) ? ' · SuperAdmin inversionista' : ''}</span><span className="font-mono">{savedCop(u.currentCapital)}</span></div>)}<button disabled className="rounded-lg bg-slate-800 p-2 text-xs text-slate-400 cursor-not-allowed">Registrar Trade (ciclo no iniciado)</button></div>
+    </details>)}
+    {!list.length && <p className="p-4 text-slate-400">No se encontraron perfiles financieros activos.</p>}
+  </div>;
+};
+
+const HistoricalBitacoraView: React.FC = () => {
+  const [historyCycleId, setHistoryCycleId] = useState('');
+  const [category, setCategory] = useState<BitacoraCategory | 'ALL'>('ALL');
+  const [query, setQuery] = useState('');
+  const closed = dataStore.getCycles().filter(c => c.status === 'CLOSED').slice().reverse();
+  const cycle = closed.find(c => c.cycleId === historyCycleId) || dataStore.getLatestClosedCycle();
+  if (!cycle || cycle.status !== 'CLOSED') return <p className="rounded-2xl border border-slate-800 bg-slate-900 p-5 text-slate-400">Aún no hay ciclos cerrados disponibles.</p>;
+  const ops = dataStore.getDailyOperations(cycle.cycleId);
+  const results = dataStore.getUserResults(cycle.cycleId).filter(r => r.isCycleClosed === true);
+  const summary = dataStore.getFinancialSummaries().find(s => s.cycleId === cycle.cycleId);
+  const totalCapital = summary?.currentManagedCapitalCop ?? results.reduce((n, r) => n + (r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop ?? 0), 0);
+  const profiles = dataStore.getUsers();
+  const groups = groupHistoricalBitacoras(ops, results);
+  const q = query.trim().toLowerCase();
+  const visibleGroups = groups.filter(g => (category === 'ALL' || category === g.category) && (!q || `${g.capital} ${formatCOP(g.capital)} ${g.category} ${g.results.map(r=>`${r.userName} ${r.userCode}`).join(' ')} ${g.ops.map(op=>`${op.date} ${op.notes || ''} ${op.userCode || ''}`).join(' ')}`.toLowerCase().includes(q)));
+  return <div className="space-y-4 text-slate-200">
+    <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+      <h1 className="text-xl font-bold">Bitácoras históricas · {cycle.name}</h1>
+      <label className="flex flex-wrap items-center gap-2 text-sm">Período de bitácoras<select aria-label="Período histórico" className="bg-slate-950 border border-slate-700 rounded-lg p-2" value={historyCycleId && closed.some(c=>c.cycleId===historyCycleId) ? historyCycleId : ''} onChange={e=>{setHistoryCycleId(e.target.value);setQuery('');setCategory('ALL');}}><option value="">Último ciclo cerrado</option>{closed.map(c=><option key={c.cycleId} value={c.cycleId}>{c.name}</option>)}</select></label>
+      <p className="text-xs text-amber-300">Ciclo cerrado · Solo lectura. Los TRADES se agrupan por su categoría y capital original; las liquidaciones por su grupo al cierre. Un cambio de capital no elimina operaciones antiguas.</p>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-sm"><div>TRADES registrados<strong className="block text-lg">{ops.length}</strong></div><div>Capital operativo al cierre<strong className="block">{savedCop(totalCapital)}</strong></div><div>Ganancias liquidadas<strong className="block">{savedCop(summary?.totalUsersProfitCop)}</strong></div><div>Comisión administrativa<strong className="block">{savedCop(summary?.totalAdminCommissionCop)}</strong></div></div>
+    </div>
+    <SelfAdminTradingCards results={results} mode="historical" />
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">{(['ALL', ...BITACORA_CATEGORIES] as const).map(cat => {
+      const selected = groups.filter(g=>cat === 'ALL' || g.category === cat);
+      return <button key={cat} type="button" aria-pressed={category === cat} onClick={()=>setCategory(cat)} className={`rounded-2xl border p-4 text-left ${cat === 'ALL' ? 'bg-slate-900 border-slate-700' : categoryStyle(cat)} ${category === cat ? 'ring-2 ring-blue-500' : ''}`}><strong className="block text-sm">{cat === 'ALL' ? 'Todas las Bitácoras' : `Bitácora ${cat}`}</strong><span className="block text-xs mt-2">{selected.length} grupos · {selected.reduce((n,g)=>n+g.ops.length,0)} TRADES</span></button>;
+    })}</div>
+    <div className="rounded-xl bg-slate-900 border border-slate-800 p-3 flex flex-wrap gap-3 items-center"><strong className="text-sm">Historial completo de TRADES ({visibleGroups.reduce((n,g)=>n+g.ops.length,0)} de {ops.length})</strong><input aria-label="Buscar grupo histórico" className="flex-1 min-w-[180px] rounded-lg bg-slate-950 border border-slate-700 p-2 text-sm" placeholder="Fecha, capital, inversionista o detalle" value={query} onChange={e=>setQuery(e.target.value)} /></div>
+    {visibleGroups.map(g=><details key={`${cycle.cycleId}_${g.category}_${g.capital}`} className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
+      <summary className="cursor-pointer list-none flex flex-wrap items-center gap-3"><span className={`rounded-full border px-2 py-1 text-xs ${categoryStyle(g.category)}`}>Bitácora {g.category}</span><strong className="font-mono">{savedCop(g.capital)}</strong><span className="text-xs text-slate-400">{g.ops.length} TRADES · {g.results.length} liquidaciones al cierre</span><span className="ml-auto text-xs text-blue-300">{formatUSD(g.ops.reduce((n,op)=>n+Number(op.amountUsd||0),0))} · Ver detalles <ChevronDown className="inline w-4 h-4"/></span></summary>
+      <div className="overflow-x-auto pt-3 border-t border-slate-800"><h3 className="font-bold text-sm mb-2">Historial de TRADES del grupo ({g.ops.length})</h3>{g.ops.length ? <table className="w-full text-xs text-left"><thead className="text-slate-400"><tr><th className="p-2">Fecha</th><th className="p-2">USD</th><th className="p-2">COP registrado</th><th className="p-2">TRM del TRADE</th><th className="p-2">Detalle</th></tr></thead><tbody className="divide-y divide-slate-800">{g.ops.map(op=><tr key={op.id}><td className="p-2">{op.date}</td><td className="p-2">{formatUSD(op.amountUsd)}</td><td className="p-2">{savedCop(op.grossCop)}</td><td className="p-2">{op.trmUsed != null ? formatTRM(op.trmUsed) : 'No disponible'}</td><td className="p-2">{op.notes || '—'}</td></tr>)}</tbody></table> : <p className="text-xs text-slate-400">No hay TRADES registrados con este capital exacto.</p>}</div>
+      <div className="overflow-x-auto pt-3 border-t border-slate-800"><h3 className="font-bold text-sm mb-2">Liquidaciones definitivas del grupo ({g.results.length})</h3><p className="text-xs text-slate-400 mb-2">Acumulado del ciclo por persona, incluido cualquier capital anterior. No se recalcula a partir de esta lista de TRADES.</p>{g.results.length ? <table className="w-full text-xs text-left"><thead className="text-slate-400"><tr><th className="p-2">Inversionista</th><th className="p-2">Capital inicial</th><th className="p-2">Capital operativo al cierre</th><th className="p-2">USD acumulado</th><th className="p-2">Ganancia oficial</th><th className="p-2">Comisión oficial</th></tr></thead><tbody className="divide-y divide-slate-800">{g.results.map(r=><tr key={r.id}><td className="p-2">{r.userName} · {r.userCode}{isSelfAdminResult(r,profiles) && <span className="block text-amber-300">SuperAdmin · Inversionista</span>}</td><td className="p-2">{savedCop(r.initialCycleCapitalCop ?? r.cycleCapitalCop)}</td><td className="p-2">{savedCop(r.currentCycleCapitalCop ?? r.groupCapitalCop ?? r.cycleCapitalCop)}</td><td className="p-2">{formatUSD(r.totalUsdOperated)}</td><td className="p-2 text-emerald-300">{savedCop(r.userProfitCop)}</td><td className="p-2">{savedCop(r.adminCommissionCop)}</td></tr>)}</tbody></table> : <p className="text-xs text-slate-400">No hay liquidaciones con este capital al cierre. Se conservan todos los TRADES del grupo.</p>}</div>
+    </details>)}
+    {!visibleGroups.length && <p className="p-4 text-slate-400">No se encontraron grupos para el filtro seleccionado.</p>}
+    <p className="text-xs text-slate-400">{results.length} liquidaciones definitivas del ciclo · {ops.length} TRADES en total.</p>
+  </div>;
+};
+
+export const AdminBitacoraView: React.FC<AdminBitacoraViewProps> = ({ onNavigate }) => {
+  const [tab, setTab] = useState<'operational' | 'history'>('operational');
+  const [, setTick] = useState(0);
+  useEffect(() => dataStore.subscribe(() => setTick(prev=>prev+1)), []);
+  const config = dataStore.getConfig();
+  const operational = config.operationalCycleId ? dataStore.getCycleById(config.operationalCycleId) : undefined;
+  const preparing = config.preparingCycleId ? dataStore.getCycleById(config.preparingCycleId) : undefined;
+  return <div className="space-y-5">
+    <div role="group" aria-label="Vista de bitácoras" className="grid grid-cols-2 gap-2 bg-slate-900 border border-slate-800 rounded-2xl p-2">
+      <button type="button" aria-pressed={tab==='operational'} onClick={()=>setTab('operational')} className={`rounded-xl p-3 font-bold text-sm flex items-center justify-center gap-2 ${tab==='operational' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-800'}`}><Activity className="w-4 h-4"/> Operativa actual</button>
+      <button type="button" aria-pressed={tab==='history'} onClick={()=>setTab('history')} className={`rounded-xl p-3 font-bold text-sm flex items-center justify-center gap-2 ${tab==='history' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:bg-slate-800'}`}><Clock className="w-4 h-4"/> Historial de ciclos</button>
+    </div>
+    {tab === 'history' ? <HistoricalBitacoraView /> : isOperationalBitacoraCycle(operational, config.operationalCycleId) ? <OperationalBitacoraView key={operational.cycleId} currentCycle={operational} onNavigate={onNavigate} /> : <PreparingBitacoraPreview blocked={operational} preparing={preparing?.status === 'OPEN' && preparing.operationalStatus === 'PREPARING' ? preparing : undefined} onNavigate={onNavigate}/>}
+  </div>;
 };
