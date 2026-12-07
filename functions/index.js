@@ -1099,32 +1099,7 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
     cors: true,
   },
   async (request) => {
-    const {
-      authUid,
-      createdByName,
-    } = await verifySuperAdminPrivileges(request);
-
-    // Este flujo es deliberadamente más estricto que otros callables administrativos:
-    // solo SuperAdmin canónico / claim superadmin / perfil SUPERADMIN.
-    const callerEmail =
-      String(request.auth?.token?.email || '').trim().toLowerCase();
-    const callerDoc = await db.collection('users').doc(authUid).get();
-    const callerData = callerDoc.exists ? (callerDoc.data() || {}) : {};
-    const isStrictSuperAdmin =
-      authUid === 'lpx4NLEEMkeh9EJFcG68oPMVdXF2' ||
-      callerEmail === 'juanes9802@gmail.com' ||
-      callerEmail === 'elcocalombiano1828@gmail.com' ||
-      request.auth?.token?.superadmin === true ||
-      request.auth?.token?.role === 'superadmin' ||
-      callerData.role === 'SUPERADMIN' ||
-      callerData.isSuperAdmin === true;
-
-    if (!isStrictSuperAdmin) {
-      throw new HttpsError(
-        'permission-denied',
-        'SUPERADMIN_REQUIRED: Solo el SuperAdmin puede ajustar capital dentro de un ciclo iniciado.'
-      );
-    }
+    const { authUid, createdByName } = await verifyCapitalAdjustmentAdmin(request);
 
     const data = request.data || {};
 
@@ -1257,11 +1232,9 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
     const configRef =
       db.collection("settings").doc("global_config");
 
-    const resultRef =
-      db.collection("cycleUserResults").doc(`${cycleId}_${canonicalUid}`);
-
-    const reinvestmentRef =
-      db.collection("reinvestments").doc(`${cycleId}_${canonicalUid}`);
+    const identityAliases = Array.from(new Set([canonicalUid, userRef.id]));
+    const resultRefs = identityAliases.map(uid => db.collection("cycleUserResults").doc(`${cycleId}_${uid}`));
+    const reinvestmentRefs = identityAliases.map(uid => db.collection("reinvestments").doc(`${cycleId}_${uid}`));
 
     const summaryRef =
       db.collection("cycleFinancialSummaries").doc(cycleId);
@@ -1286,16 +1259,16 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
         userSnap,
         cycleSnap,
         configSnap,
-        resultSnap,
-        reinvestmentSnap,
+        resultSnaps,
+        reinvestmentSnaps,
         summarySnap,
       ] = await Promise.all([
         transaction.get(adjustmentRef),
         transaction.get(userRef),
         transaction.get(cycleRef),
         transaction.get(configRef),
-        transaction.get(resultRef),
-        transaction.get(reinvestmentRef),
+        Promise.all(resultRefs.map(ref => transaction.get(ref))),
+        Promise.all(reinvestmentRefs.map(ref => transaction.get(ref))),
         transaction.get(summaryRef),
       ]);
 
@@ -1323,7 +1296,8 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
         throw new HttpsError("not-found", "TARGET_CYCLE_NOT_FOUND");
       }
 
-      if (!resultSnap.exists) {
+      const existingResults = resultSnaps.filter(snap => snap.exists);
+      if (existingResults.length !== 1) {
         throw new HttpsError(
           "failed-precondition",
           "CYCLE_USER_RESULT_NOT_FOUND: El usuario no pertenece al ciclo operativo actual."
@@ -1333,7 +1307,12 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
       const user = userSnap.data() || {};
       const cycle = cycleSnap.data() || {};
       const config = configSnap.exists ? (configSnap.data() || {}) : {};
+      const resultSnap = existingResults[0];
+      const resultRef = resultSnap.ref;
       const result = resultSnap.data() || {};
+      if (result.cycleId !== cycleId || ![result.userId, result.userUid].some(uid => identityAliases.includes(uid)) || [result.userId, result.userUid].filter(Boolean).some(uid => !identityAliases.includes(uid))) {
+        throw new HttpsError("failed-precondition", "CYCLE_USER_RESULT_IDENTITY_MISMATCH");
+      }
 
       if (!isTradingParticipantProfile(user) || user.status !== "ACTIVE") {
         throw new HttpsError(
@@ -1352,7 +1331,7 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
         );
       }
 
-      if (cycle.isClosing === true) {
+      if (cycle.isClosing === true || cycle.isStarting === true) {
         throw new HttpsError(
           "failed-precondition",
           "CYCLE_IS_CLOSING: No se puede modificar capital mientras el ciclo está en proceso de cierre."
@@ -1375,7 +1354,7 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
 
       // Una solicitud de reinversión ya radicada contiene snapshots de capital.
       // Cambiar la base por debajo de ella produciría un conflicto al cierre.
-      if (reinvestmentSnap.exists) {
+      for (const reinvestmentSnap of reinvestmentSnaps.filter(snap => snap.exists)) {
         const reinv = reinvestmentSnap.data() || {};
         const blockingStatuses = new Set([
           "PENDING",
@@ -1414,6 +1393,9 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
         );
       }
 
+      if (data.expectedCapitalCop !== undefined && Number(data.expectedCapitalCop) !== userCurrentCapital) {
+        throw new HttpsError("failed-precondition", "CAPITAL_STATE_MISMATCH: El capital cambió. Actualiza antes de confirmar.");
+      }
       if (userCurrentCapital !== resultCurrentCapital) {
         throw new HttpsError(
           "failed-precondition",
@@ -1491,7 +1473,7 @@ exports.adminAdjustActiveCycleCapitalCallable = onCall(
         clientRequestId: cleanRequestId,
         cycleId,
         userUid: canonicalUid,
-        userId: canonicalUid,
+        userId: result.userId || result.userUid || userRef.id,
         userCode: user.userCode || result.userCode || "",
         userName: user.fullName || result.userName || "",
         userEmail: user.email || result.email || "",
@@ -6240,7 +6222,15 @@ exports.submitReinvestmentRequestCallable = onCall(
         0
       );
 
-      if (currentCapitalSnapshotCop !== effectiveCycleCapitalCop) {
+      let authorizedPreparationCapital = false;
+      if (isPostClosureRequest && currentCapitalSnapshotCop !== effectiveCycleCapitalCop) {
+        const proofSnap = await transaction.get(preparationCapitalRef(targetCycleId, userDocRef.id));
+        authorizedPreparationCapital = validPreparationCapitalProof(proofSnap.exists ? proofSnap.data() : null, {
+          previousResult: resData, targetCycleId, userDocId: userDocRef.id, sourceCycleId: sourceCycleId.trim(),
+          sourceClosureVersion: Number(cycleData.closureVersion), currentCapital: currentCapitalSnapshotCop,
+        });
+      }
+      if (currentCapitalSnapshotCop !== effectiveCycleCapitalCop && !authorizedPreparationCapital) {
         throw new HttpsError(
           "failed-precondition",
           `CAPITAL_BASE_SNAPSHOT_MISMATCH: El capital actual registrado ($${currentCapitalSnapshotCop.toLocaleString("es-CO")}) no coincide con el capital operativo vigente del ciclo ($${effectiveCycleCapitalCop.toLocaleString("es-CO")}).`
@@ -10753,444 +10743,185 @@ exports.adminConfigureTradingParticipantCallable = onCall(
  * - No modifica snapshots congelados ni resultados del ciclo.
  * - Firestore Rules siguen bloqueando cambios financieros client-side.
  */
+// Server-only proof of an authorized adjustment for one specific preparation.
+function preparationCapitalRef(cycleId, userDocId) {
+  return db.collection("preparationCapitalAdjustments").doc(`${cycleId}_${userDocId}`);
+}
+function validPreparationCapitalProof(proof, context) {
+  if (!proof || !context.previousResult) return false;
+  const previous = context.previousResult;
+  const prior = Number(previous.currentCycleCapitalCop ?? previous.groupCapitalCop ?? previous.cycleCapitalCop);
+  return previous.isCycleClosed === true && Number.isSafeInteger(prior) && prior >= 2000000 &&
+    proof.schemaVersion === 1 && proof.targetCycleId === context.targetCycleId &&
+    proof.userDocId === context.userDocId && proof.sourceCycleId === context.sourceCycleId &&
+    Number.isSafeInteger(context.sourceClosureVersion) && context.sourceClosureVersion > 0 &&
+    proof.sourceClosureVersion === context.sourceClosureVersion &&
+    proof.previousOperationalCapitalCop === prior && proof.currentCapitalCop === context.currentCapital &&
+    Number.isSafeInteger(proof.currentCapitalCop) && proof.currentCapitalCop >= 2000000 &&
+    Number.isSafeInteger(proof.adjustmentCount) && proof.adjustmentCount > 0;
+}
+function isLegacySelfAdminCapital(profile) {
+  return profile.role === "ADMIN" && profile.commissionMode === "SELF_ADMIN" && profile.participatesInTrading === true;
+}
+async function verifyCapitalAdjustmentAdmin(request) {
+  const authUid = request.auth?.uid;
+  if (!authUid) throw new HttpsError("unauthenticated", "Usuario no autenticado.");
+  const token = request.auth?.token || {};
+  const caller = await db.collection("users").doc(authUid).get();
+  const data = caller.exists ? caller.data() || {} : {};
+  const email = String(token.email || "").trim().toLowerCase();
+  if (!(authUid === "lpx4NLEEMkeh9EJFcG68oPMVdXF2" ||
+    (token.email_verified === true && ["juanes9802@gmail.com", "elcocalombiano1828@gmail.com"].includes(email)) ||
+    token.superadmin === true || token.role === "superadmin" || data.role === "SUPERADMIN")) {
+    throw new HttpsError("permission-denied", "SUPERADMIN_REQUIRED: Solo el SuperAdmin puede ajustar capital.");
+  }
+  return { authUid, createdByName: data.fullName || data.displayName || email || "SuperAdmin" };
+}
 exports.adminUpdateInvestorCapitalCallable = onCall(
-  {
-    region: "us-central1",
-    cors: true,
-  },
+  { region: "us-central1", cors: true },
   async (request) => {
-    const {
-      authUid,
-      createdByName,
-    } = await verifySuperAdminPrivileges(request);
-
-    const {
-      targetUid,
-      currentCapital,
-      userPercentage,
-      adminPercentage,
-    } = request.data || {};
-
-    const cleanTargetUid =
-      typeof targetUid === "string"
-        ? targetUid.trim()
-        : "";
-
-    const parsedCapital =
-      Number(currentCapital);
-
-    const splitWasProvided =
-      userPercentage !== undefined ||
-      adminPercentage !== undefined;
-
-    const parsedUserPercentage =
-      Number(userPercentage);
-
-    const parsedAdminPercentage =
-      Number(adminPercentage);
-
-    if (!cleanTargetUid) {
-      throw new HttpsError(
-        "invalid-argument",
-        "TARGET_UID_REQUIRED"
-      );
+    const { authUid, createdByName } = await verifyCapitalAdjustmentAdmin(request);
+    const data = request.data || {};
+    const targetUid = typeof data.targetUid === "string" ? data.targetUid.trim() : "";
+    const next = Number(data.currentCapital);
+    const reason = typeof data.reason === "string" ? data.reason.trim() : "";
+    const expected = Number(data.expectedCapitalCop);
+    const requestId = typeof data.clientRequestId === "string" ? data.clientRequestId.trim() : "";
+    if (!targetUid || targetUid.includes("/") || !Number.isSafeInteger(next) || next < 2000000) {
+      throw new HttpsError("invalid-argument", "INVALID_TRADING_CAPITAL: Selecciona un usuario y capital entero de al menos $2.000.000 COP.");
     }
-
-    if (
-      !Number.isFinite(parsedCapital) ||
-      parsedCapital < 2000000 ||
-      parsedCapital > Number.MAX_SAFE_INTEGER
-    ) {
-      throw new HttpsError(
-        "invalid-argument",
-        "INVALID_TRADING_CAPITAL: El capital debe ser igual o superior a $2.000.000 COP."
-      );
+    let userRef = db.collection("users").doc(targetUid);
+    const direct = await userRef.get();
+    if (!direct.exists) {
+      const matches = await db.collection("users").where("uid", "==", targetUid).limit(2).get();
+      if (matches.size !== 1) throw new HttpsError("failed-precondition", "TARGET_USER_NOT_UNIQUE");
+      userRef = matches.docs[0].ref;
     }
-
-    const roundedCapital =
-      Math.round(parsedCapital);
-
-    const settingsRef =
-      db.collection("settings").doc("global_config");
-
-    const settingsSnap =
-      await settingsRef.get();
-
-    if (!settingsSnap.exists) {
-      throw new HttpsError(
-        "failed-precondition",
-        "GLOBAL_CONFIG_NOT_FOUND"
-      );
-    }
-
-    const settings =
-      settingsSnap.data() || {};
-
-    const preparingCycleId =
-      typeof settings.preparingCycleId === "string"
-        ? settings.preparingCycleId.trim()
-        : "";
-
-    const operationalCycleId =
-      typeof settings.operationalCycleId === "string"
-        ? settings.operationalCycleId.trim()
-        : "";
-
-    if (operationalCycleId) {
-      throw new HttpsError(
-        "failed-precondition",
-        "CAPITAL_EDIT_BLOCKED_DURING_OPERATIONAL_CYCLE"
-      );
-    }
-
-    if (!preparingCycleId) {
-      throw new HttpsError(
-        "failed-precondition",
-        "NO_PREPARING_CYCLE_AVAILABLE"
-      );
-    }
-
-    const directRef =
-      db.collection("users").doc(cleanTargetUid);
-
-    const directSnap =
-      await directRef.get();
-
-    let userRef = null;
-    let userSnap = null;
-
-    if (directSnap.exists) {
-      userRef = directRef;
-      userSnap = directSnap;
-    } else {
-      const uidQuery =
-        await db
-          .collection("users")
-          .where("uid", "==", cleanTargetUid)
-          .limit(2)
-          .get();
-
-      if (uidQuery.empty) {
-        throw new HttpsError(
-          "not-found",
-          "TARGET_USER_NOT_FOUND"
-        );
+    const settingsRef = db.collection("settings").doc("global_config");
+    const nowIso = new Date().toISOString();
+    return db.runTransaction(async transaction => {
+      const [settingsSnap, userSnap] = await Promise.all([transaction.get(settingsRef), transaction.get(userRef)]);
+      const settings = settingsSnap.data() || {};
+      const user = userSnap.data() || {};
+      const targetCycleId = settings.preparingCycleId;
+      if (!settingsSnap.exists || settings.operationalCycleId || !targetCycleId ||
+          (data.expectedPreparingCycleId && data.expectedPreparingCycleId !== targetCycleId)) {
+        throw new HttpsError("failed-precondition", "NO_PREPARING_CYCLE_AVAILABLE: Crea y enlaza el siguiente ciclo en preparación, sin iniciarlo.");
       }
-
-      if (uidQuery.size > 1) {
-        throw new HttpsError(
-          "failed-precondition",
-          "TARGET_USER_UID_AMBIGUOUS"
-        );
+      const cycleRef = db.collection("monthlyCycles").doc(targetCycleId);
+      const proofRef = preparationCapitalRef(targetCycleId, userRef.id);
+      const [cycleSnap, proofSnap, results, requests] = await Promise.all([
+        transaction.get(cycleRef), transaction.get(proofRef),
+        transaction.get(db.collection("cycleUserResults").where("cycleId", "==", targetCycleId).limit(1)),
+        transaction.get(db.collection("reinvestments").where("targetCycleId", "==", targetCycleId)),
+      ]);
+      const cycle = cycleSnap.data() || {};
+      if (!cycleSnap.exists || cycle.status !== "OPEN" || cycle.operationalStatus !== "PREPARING" ||
+          cycle.isStarting === true || cycle.isClosing === true || cycle.preparationNeedsReview === true || !results.empty) {
+        throw new HttpsError("failed-precondition", "CAPITAL_EDIT_REQUIRES_PREPARING_CYCLE: El ciclo no admite ajustes de apertura.");
       }
-
-      userSnap =
-        uidQuery.docs[0];
-
-      userRef =
-        userSnap.ref;
-    }
-
-    const resolvedUserDocId =
-      userRef.id;
-
-    const cycleRef =
-      db.collection("monthlyCycles").doc(preparingCycleId);
-
-    const frozenResultRef =
-      db
-        .collection("cycleUserResults")
-        .doc(`${preparingCycleId}_${resolvedUserDocId}`);
-
-    const [
-      cycleSnap,
-      frozenResultSnap,
-    ] = await Promise.all([
-      cycleRef.get(),
-      frozenResultRef.get(),
-    ]);
-
-    if (!cycleSnap.exists) {
-      throw new HttpsError(
-        "failed-precondition",
-        "PREPARING_CYCLE_NOT_FOUND"
-      );
-    }
-
-    const cycle =
-      cycleSnap.data() || {};
-
-    if (cycle.operationalStatus !== "PREPARING") {
-      throw new HttpsError(
-        "failed-precondition",
-        "CAPITAL_EDIT_REQUIRES_PREPARING_CYCLE"
-      );
-    }
-
-    if (frozenResultSnap.exists) {
-      throw new HttpsError(
-        "failed-precondition",
-        "TARGET_USER_ALREADY_FROZEN_IN_CYCLE"
-      );
-    }
-
-    const user =
-      userSnap.data() || {};
-
-    const isSelfAdmin =
-      user.commissionMode === "SELF_ADMIN";
-
-    const previousUserPercentage =
-      Number(user.userPercentage);
-
-    const previousAdminPercentage =
-      Number(user.adminPercentage);
-
-    let effectiveUserPercentage;
-    let effectiveAdminPercentage;
-
-    if (isSelfAdmin) {
-      effectiveUserPercentage = 100;
-      effectiveAdminPercentage = 0;
-    } else if (!splitWasProvided) {
-      effectiveUserPercentage =
-        Number.isFinite(previousUserPercentage)
-          ? previousUserPercentage
-          : 75;
-
-      effectiveAdminPercentage =
-        Number.isFinite(previousAdminPercentage)
-          ? previousAdminPercentage
-          : 25;
-    } else {
-      if (
-        !Number.isFinite(parsedUserPercentage) ||
-        !Number.isFinite(parsedAdminPercentage)
-      ) {
-        throw new HttpsError(
-          "invalid-argument",
-          "INVALID_PERCENTAGE_SPLIT"
-        );
+      if (!userSnap.exists || !isTradingParticipantProfile(user) || user.status !== "ACTIVE") {
+        throw new HttpsError("failed-precondition", "TARGET_USER_NOT_ACTIVE_TRADING_PARTICIPANT");
       }
-
-      effectiveUserPercentage =
-        Math.round(parsedUserPercentage * 100) / 100;
-
-      effectiveAdminPercentage =
-        Math.round(parsedAdminPercentage * 100) / 100;
-
-      if (
-        effectiveUserPercentage <= 0 ||
-        effectiveUserPercentage > 100 ||
-        effectiveAdminPercentage < 0 ||
-        effectiveAdminPercentage >= 100
-      ) {
-        throw new HttpsError(
-          "invalid-argument",
-          "INVALID_PERCENTAGE_RANGE"
-        );
-      }
-
-      const percentageTotal =
-        Math.round(
-          (
-            effectiveUserPercentage +
-            effectiveAdminPercentage
-          ) * 100
-        ) / 100;
-
-      if (Math.abs(percentageTotal - 100) > 0.01) {
-        throw new HttpsError(
-          "invalid-argument",
-          "INVALID_PERCENTAGE_TOTAL: Los porcentajes deben sumar exactamente 100%."
-        );
-      }
-    }
-
-    const previousCapital =
-      Number(user.currentCapital || 0);
-
-    const previousCategory =
-      user.category || null;
-
-    const category =
-      getCanonicalCategoryForCapital(
-        roundedCapital
-      );
-
-    const nowIso =
-      new Date().toISOString();
-
-    await db.runTransaction(
-      async (transaction) => {
-        const [
-          freshSettingsSnap,
-          freshCycleSnap,
-          freshUserSnap,
-          freshFrozenSnap,
-        ] = await Promise.all([
-          transaction.get(settingsRef),
-          transaction.get(cycleRef),
-          transaction.get(userRef),
-          transaction.get(frozenResultRef),
+      const old = Number(user.currentCapital);
+      if (!Number.isSafeInteger(old) || old < 2000000) throw new HttpsError("failed-precondition", "INVALID_PROFILE_CAPITAL");
+      const aliases = new Set([userRef.id, user.uid].filter(Boolean));
+      const belongs = value => aliases.has(value.userId) || aliases.has(value.userUid);
+      let prior = null;
+      const sourceCycleId = cycle.previousCycleId || null;
+      const sourceClosureVersion = Number(cycle.sourceClosureVersion || 0);
+      if (sourceCycleId) {
+        const [sourceSnap, priorResults] = await Promise.all([
+          transaction.get(db.collection("monthlyCycles").doc(sourceCycleId)),
+          transaction.get(db.collection("cycleUserResults").where("cycleId", "==", sourceCycleId)),
         ]);
-
-        if (
-          !freshSettingsSnap.exists ||
-          !freshCycleSnap.exists ||
-          !freshUserSnap.exists
-        ) {
-          throw new HttpsError(
-            "failed-precondition",
-            "CAPITAL_EDIT_CONTEXT_CHANGED"
-          );
+        const source = sourceSnap.data() || {};
+        if (!sourceSnap.exists || source.status !== "CLOSED" || source.isClosing === true || source.nextCycleId !== targetCycleId ||
+            !Number.isSafeInteger(sourceClosureVersion) || sourceClosureVersion <= 0 || Number(source.closureVersion) !== sourceClosureVersion) {
+          throw new HttpsError("failed-precondition", "STALE_PREPARATION_STATE: El cierre anterior no concilia con la preparación.");
         }
-
-        const freshSettings =
-          freshSettingsSnap.data() || {};
-
-        const freshCycle =
-          freshCycleSnap.data() || {};
-
-        if (
-          freshSettings.preparingCycleId !== preparingCycleId ||
-          freshSettings.operationalCycleId
-        ) {
-          throw new HttpsError(
-            "failed-precondition",
-            "CAPITAL_EDIT_CONTEXT_CHANGED"
-          );
-        }
-
-        if (
-          freshCycle.operationalStatus !== "PREPARING"
-        ) {
-          throw new HttpsError(
-            "failed-precondition",
-            "CAPITAL_EDIT_REQUIRES_PREPARING_CYCLE"
-          );
-        }
-
-        if (freshFrozenSnap.exists) {
-          throw new HttpsError(
-            "failed-precondition",
-            "TARGET_USER_ALREADY_FROZEN_IN_CYCLE"
-          );
-        }
-
-        transaction.update(
-          userRef,
-          {
-            currentCapital:
-              roundedCapital,
-
-            category,
-
-            userPercentage:
-              effectiveUserPercentage,
-
-            adminPercentage:
-              effectiveAdminPercentage,
-
-            updatedAt:
-              nowIso,
-
-            updatedBy:
-              authUid,
-          }
-        );
+        const matching = priorResults.docs.filter(doc => belongs(doc.data() || {}));
+        if (matching.length > 1) throw new HttpsError("failed-precondition", "AMBIGUOUS_PREVIOUS_RESULT");
+        prior = matching.length ? matching[0].data() : null;
+        if (prior && [prior.userId, prior.userUid].filter(Boolean).some(uid => !aliases.has(uid))) throw new HttpsError("failed-precondition", "AMBIGUOUS_PREVIOUS_RESULT");
+      } else if (cycle.isGenesis !== true) {
+        throw new HttpsError("failed-precondition", "CYCLE_LINK_MISMATCH");
       }
-    );
-
-    await db.collection("auditLogs").add({
-      action:
-        "ADMIN_INVESTOR_CAPITAL_UPDATED",
-
-      performedBy:
-        authUid,
-
-      performedByName:
-        createdByName,
-
-      cycleId:
-        preparingCycleId,
-
-      targetEntity:
-        resolvedUserDocId,
-
-      timestamp:
-        admin.firestore.FieldValue.serverTimestamp(),
-
-      previousValue:
-        previousCapital,
-
-      newValue:
-        roundedCapital,
-
-      details: {
-        targetUserDocId:
-          resolvedUserDocId,
-
-        targetUserUid:
-          user.uid || cleanTargetUid,
-
-        previousCapital,
-        newCapital:
-          roundedCapital,
-
-        previousCategory,
-        newCategory:
-          category,
-
-        previousUserPercentage:
-          Number.isFinite(previousUserPercentage)
-            ? previousUserPercentage
-            : null,
-
-        newUserPercentage:
-          effectiveUserPercentage,
-
-        previousAdminPercentage:
-          Number.isFinite(previousAdminPercentage)
-            ? previousAdminPercentage
-            : null,
-
-        newAdminPercentage:
-          effectiveAdminPercentage,
-
-        preparingCycleId,
-      },
-    }).catch(() => {});
-
-    return {
-      success: true,
-
-      targetUserDocId:
-        resolvedUserDocId,
-
-      currentCapital:
-        roundedCapital,
-
-      category,
-
-      userPercentage:
-        effectiveUserPercentage,
-
-      adminPercentage:
-        effectiveAdminPercentage,
-
-      preparingCycleId,
-
-      message:
-        `Condiciones financieras actualizadas correctamente: $${roundedCapital.toLocaleString("es-CO")} COP, ${effectiveUserPercentage}% inversionista / ${effectiveAdminPercentage}% administracion.`,
-    };
+      if (!prior && user.entryCycleId !== targetCycleId) throw new HttpsError("failed-precondition", "NO_PREVIOUS_RESULT_OR_NEW_ENROLLMENT");
+      const currentContext = { previousResult: prior, targetCycleId, userDocId: userRef.id, sourceCycleId, sourceClosureVersion, currentCapital: old };
+      const oldProof = proofSnap.exists ? proofSnap.data() : null;
+      // Existing proof must match current authoritative profile; never re-anchor an unexplained change.
+      if (prior) {
+        const historicalCapital = Number(prior.currentCycleCapitalCop ?? prior.groupCapitalCop ?? prior.cycleCapitalCop);
+        if (prior.isCycleClosed !== true || !Number.isSafeInteger(historicalCapital) || historicalCapital < 2000000 ||
+            (oldProof && !validPreparationCapitalProof(oldProof, currentContext)) ||
+            (!oldProof && old !== historicalCapital && !isLegacySelfAdminCapital(user))) {
+          throw new HttpsError("failed-precondition", "CAPITAL_RECONCILIATION_REQUIRED: El capital anterior no concilia. No se sobrescribió.");
+        }
+      } else if (oldProof && (oldProof.schemaVersion !== 1 || oldProof.currentCapitalCop !== old || oldProof.targetCycleId !== targetCycleId || oldProof.userDocId !== userRef.id)) {
+        throw new HttpsError("failed-precondition", "CAPITAL_RECONCILIATION_REQUIRED");
+      }
+      const changed = old !== next;
+      const splitProvided = data.userPercentage !== undefined || data.adminPercentage !== undefined;
+      if (changed && splitProvided) throw new HttpsError("invalid-argument", "SEPARATE_CAPITAL_AND_SPLIT_ADJUSTMENTS: Ajusta capital y porcentajes por separado.");
+      const split = getTradingSplitForProfile(user);
+      const userPct = user.commissionMode === "SELF_ADMIN" ? 100 : data.userPercentage === undefined ? split.userPercentage : Number(data.userPercentage);
+      const adminPct = user.commissionMode === "SELF_ADMIN" ? 0 : data.adminPercentage === undefined ? split.adminPercentage : Number(data.adminPercentage);
+      if (!Number.isFinite(userPct) || !Number.isFinite(adminPct) || userPct <= 0 || userPct > 100 || adminPct < 0 || adminPct >= 100 || Math.abs(userPct + adminPct - 100) > 0.001) {
+        throw new HttpsError("invalid-argument", "INVALID_PERCENTAGE_SPLIT");
+      }
+      const category = getCanonicalCategoryForCapital(next);
+      if (changed) {
+        if (!Number.isSafeInteger(expected) || expected !== old || data.expectedPreparingCycleId !== targetCycleId || reason.length < 4 || reason.length > 1000 || !/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)) {
+          throw new HttpsError("failed-precondition", "CAPITAL_ADJUSTMENT_CONTEXT_REQUIRED: Actualiza el perfil e indica el motivo y el capital anterior.");
+        }
+        if (requests.docs.some(doc => {
+          const req = doc.data() || {};
+          return belongs(req) && (req.status !== "REJECTED" || req.appliedAtCycleClosure === true || req.appliedAtCycleStart === true || req.externalFundingStatus === "CONFIRMED");
+        })) throw new HttpsError("failed-precondition", "ACTIVE_REINVESTMENT_REQUEST_BLOCKS_CAPITAL_ADJUSTMENT");
+      }
+      // A duplicate absolute SET is a no-op; a new request with a stale base cannot change capital.
+      if (!changed && (!splitProvided || (userPct === Number(user.userPercentage) && adminPct === Number(user.adminPercentage)))) {
+        return { success: true, targetUserDocId: userRef.id, currentCapital: old, category: user.category || category, userPercentage: userPct, adminPercentage: adminPct, preparingCycleId: targetCycleId, message: "El capital ya coincide con el solicitado." };
+      }
+      if (!changed && data.expectedCapitalCop !== undefined && expected !== old) throw new HttpsError("failed-precondition", "CAPITAL_STATE_MISMATCH");
+      const auditRef = db.collection("auditLogs").doc();
+      if (changed) {
+        const adjustmentId = `prepcap_${targetCycleId}_${userRef.id}_${requestId}`;
+        const adjustmentRef = db.collection("capitalAdjustments").doc(adjustmentId);
+        const existing = await transaction.get(adjustmentRef);
+        if (existing.exists) throw new HttpsError("failed-precondition", "CAPITAL_ADJUSTMENT_REQUEST_ALREADY_USED");
+        const proof = {
+          schemaVersion: 1, targetCycleId, sourceCycleId, sourceClosureVersion, userDocId: userRef.id,
+          previousOperationalCapitalCop: prior ? Number(prior.currentCycleCapitalCop ?? prior.groupCapitalCop ?? prior.cycleCapitalCop) : null,
+          originalProfileCapitalCop: oldProof ? oldProof.originalProfileCapitalCop : old,
+          currentCapitalCop: next, adjustmentCount: Number(oldProof?.adjustmentCount || 0) + 1,
+          lastAdjustmentId: adjustmentId, updatedAt: nowIso,
+        };
+        transaction.set(proofRef, proof);
+        transaction.set(adjustmentRef, {
+          id: adjustmentId, clientRequestId: requestId, cycleId: targetCycleId, phase: "PREPARING",
+          userId: userRef.id, userUid: user.uid || userRef.id, userCode: user.userCode || "", userName: user.fullName || "",
+          adjustmentType: "SET", amountCop: Math.abs(next-old), deltaCop: next-old, previousCapitalCop: old, newCapitalCop: next,
+          previousCategory: user.category || getCanonicalCategoryForCapital(old), newCategory: category,
+          reason, effectiveAt: nowIso, createdAt: nowIso, createdByUid: authUid, createdByName, historicalTradesModified: false,
+        });
+      }
+      transaction.update(userRef, { currentCapital: next, category, ...(splitProvided ? { userPercentage: userPct, adminPercentage: adminPct } : {}), updatedAt: nowIso, updatedBy: authUid });
+      transaction.set(auditRef, {
+        id: auditRef.id, action: "ADMIN_INVESTOR_CAPITAL_UPDATED", performedBy: authUid, performedByName: createdByName,
+        cycleId: targetCycleId, targetEntity: userRef.id, timestamp: admin.firestore.FieldValue.serverTimestamp(),
+        previousValue: old, newValue: next, details: { phase: "PREPARING", previousCapital: old, newCapital: next, reason: reason || "Actualización de porcentajes", sourceCycleId, sourceClosureVersion, historicalTradesModified: false },
+      });
+      return { success: true, targetUserDocId: userRef.id, currentCapital: next, category, userPercentage: userPct, adminPercentage: adminPct, preparingCycleId: targetCycleId, message: `Capital de apertura registrado: $${next.toLocaleString("es-CO")} COP.` };
+    });
   }
 );
 
 
 // Carry-forward uses the final operational snapshot, not the initial capital.
 // SELF_ADMIN profile may have a legitimate independently administered capital change.
-function resolveCarryForwardCapitalForStart(profile, previousResult) {
+function resolveCarryForwardCapitalForStart(profile, previousResult, preparationProof = null, preparationContext = null) {
   const current = Number(profile.currentCapital);
   if (profile.currentCapital == null || !Number.isSafeInteger(current) || current < 2000000) {
     throw new HttpsError("failed-precondition", "INVALID_PROFILE_CAPITAL: Capital actual no verificable.");
@@ -11199,6 +10930,12 @@ function resolveCarryForwardCapitalForStart(profile, previousResult) {
   const final = Number(previousResult.currentCycleCapitalCop ?? previousResult.groupCapitalCop ?? previousResult.cycleCapitalCop);
   if (previousResult.isCycleClosed !== true || !Number.isSafeInteger(final) || final < 2000000) {
     throw new HttpsError("failed-precondition", "INVALID_PREVIOUS_CAPITAL: Liquidación anterior no verificable.");
+  }
+  if (preparationProof) {
+    if (!validPreparationCapitalProof(preparationProof, { ...preparationContext, previousResult, currentCapital: current })) {
+      throw new HttpsError("failed-precondition", "CAPITAL_RECONCILIATION_REQUIRED: El ajuste de preparación no coincide con el perfil o cierre anterior.");
+    }
+    return current;
   }
   if (current === final) return final;
   if (profile.role === "ADMIN" && profile.commissionMode === "SELF_ADMIN" && profile.participatesInTrading === true) return current;
@@ -11591,6 +11328,15 @@ exports.adminStartCycleCallable = onCall(
         }
       });
 
+      const preparationProofs = new Map();
+      const preparationProofsSnap = await db.collection("preparationCapitalAdjustments").where("targetCycleId", "==", targetCycleId).get();
+      for (const proofDoc of preparationProofsSnap.docs) {
+        const proof = proofDoc.data() || {};
+        if (!proof.userDocId || proofDoc.id !== `${targetCycleId}_${proof.userDocId}` || preparationProofs.has(proof.userDocId)) {
+          throw new HttpsError("failed-precondition", "INVALID_PREPARATION_CAPITAL_PROOF");
+        }
+        preparationProofs.set(proof.userDocId, proof);
+      }
       for (const uid of participantUids) {
         const uProfile = userProfilesMap.get(uid);
         if (!uProfile) throw new HttpsError("failed-precondition", "START_PROFILE_MISSING: Falta un perfil de la cohorte previa. Conciliar antes de iniciar.");
@@ -11599,6 +11345,17 @@ exports.adminStartCycleCallable = onCall(
 
         const req = reinvByUserUid[uid];
         const prevRes = prevUserResultsMap.get(uid);
+        const preparationContext = { targetCycleId, userDocId: uProfile.ref.id, sourceCycleId, sourceClosureVersion: Number(cycleBData.sourceClosureVersion || 0) };
+        const preparationProof = preparationProofs.get(uProfile.ref.id) || null;
+        if (preparationProof && !prevRes && (preparationProof.schemaVersion !== 1 || preparationProof.sourceCycleId !== sourceCycleId || preparationProof.sourceClosureVersion !== preparationContext.sourceClosureVersion || preparationProof.currentCapitalCop !== Number(uProfile.currentCapital))) {
+          throw new HttpsError("failed-precondition", "INVALID_NEW_PARTICIPANT_PREPARATION_CAPITAL");
+        }
+        if (req?.postClosureRequest === true && prevRes) {
+          resolveCarryForwardCapitalForStart(uProfile, prevRes, preparationProof, preparationContext);
+        }
+        if (preparationProof && req && req.postClosureRequest !== true) {
+          throw new HttpsError("failed-precondition", "REINVESTMENT_CAPITAL_RECONCILIATION_REQUIRED: Ajuste de apertura y reinversión previa incompatibles.");
+        }
 
         let finalCapitalCop = 0;
         let finalIncreaseAppliedCop = 0;
@@ -11650,7 +11407,7 @@ exports.adminStartCycleCallable = onCall(
             },
           });
         } else {
-          finalCapitalCop = resolveCarryForwardCapitalForStart(uProfile, prevRes);
+          finalCapitalCop = resolveCarryForwardCapitalForStart(uProfile, prevRes, preparationProof, preparationContext);
         }
 
         if (!Number.isSafeInteger(finalCapitalCop) || finalCapitalCop < 2000000) {
@@ -11679,7 +11436,7 @@ exports.adminStartCycleCallable = onCall(
             cycleCapitalCop: finalCapitalCop,
             initialCycleCapitalCop: finalCapitalCop,
             currentCycleCapitalCop: finalCapitalCop,
-            openingCapitalSource: req ? "APPROVED_REINVESTMENT" : prevRes && Number(uProfile.currentCapital) !== Number(prevRes.currentCycleCapitalCop ?? prevRes.groupCapitalCop ?? prevRes.cycleCapitalCop) ? "SELF_ADMIN_PROFILE" : prevRes ? "RECONCILED_PREVIOUS_OPERATIONAL" : "NEW_PROFILE",
+            openingCapitalSource: req ? "APPROVED_REINVESTMENT" : preparationProof ? "AUTHORIZED_PREPARATION_ADJUSTMENT" : prevRes && Number(uProfile.currentCapital) !== Number(prevRes.currentCycleCapitalCop ?? prevRes.groupCapitalCop ?? prevRes.cycleCapitalCop) ? "SELF_ADMIN_PROFILE" : prevRes ? "RECONCILED_PREVIOUS_OPERATIONAL" : "NEW_PROFILE",
             previousOperationalCapitalCop: prevRes ? Number(prevRes.currentCycleCapitalCop ?? prevRes.groupCapitalCop ?? prevRes.cycleCapitalCop) : null,
             cycleCategory: finalCategory,
             initialCycleCategory: finalCategory,

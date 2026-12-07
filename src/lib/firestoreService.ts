@@ -309,8 +309,12 @@ export const firestoreService = {
   async adminUpdateInvestorCapital(params: {
     targetUid: string;
     currentCapital: number;
-    userPercentage: number;
-    adminPercentage: number;
+    userPercentage?: number;
+    adminPercentage?: number;
+    expectedCapitalCop?: number;
+    expectedPreparingCycleId?: string;
+    reason?: string;
+    clientRequestId?: string;
   }): Promise<{
     success: boolean;
     targetUserDocId: string;
@@ -325,8 +329,12 @@ export const firestoreService = {
       {
         targetUid: string;
         currentCapital: number;
-        userPercentage: number;
-        adminPercentage: number;
+        userPercentage?: number;
+        adminPercentage?: number;
+        expectedCapitalCop?: number;
+        expectedPreparingCycleId?: string;
+        reason?: string;
+        clientRequestId?: string;
       },
       {
         success: boolean;
@@ -361,6 +369,7 @@ export const firestoreService = {
     targetCapitalCop?: number;
     reason: string;
     clientRequestId: string;
+    expectedCapitalCop?: number;
   }): Promise<{
     success: boolean;
     adjustmentId: string;

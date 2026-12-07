@@ -101,6 +101,7 @@ export const UserManagementView: React.FC = () => {
 
   // Ajuste de capital dentro de ciclo operativo STARTED
   const [capitalAdjustUser, setCapitalAdjustUser] = useState<UserProfile | null>(null);
+  const [capitalAdjustContext, setCapitalAdjustContext] = useState<string>('');
   const [capitalAdjustType, setCapitalAdjustType] = useState<'INCREASE' | 'DECREASE' | 'SET'>('INCREASE');
   const [capitalAdjustValue, setCapitalAdjustValue] = useState('');
   const [capitalAdjustReason, setCapitalAdjustReason] = useState('');
@@ -170,8 +171,9 @@ export const UserManagementView: React.FC = () => {
   const canAdjustActiveCycleCapital =
     isSuperAdmin &&
     !!operationalCycle &&
-    operationalCycle.status !== 'CLOSED' &&
-    operationalCycle.operationalStatus === 'STARTED';
+    (operationalCycle.status === 'OPEN' || operationalCycle.status === 'REOPENED') &&
+    operationalCycle.operationalStatus === 'STARTED' &&
+    !operationalCycle.isClosing && !operationalCycle.isStarting;
 
   const preparingCycleId = config?.preparingCycleId;
   const preparingCycle = preparingCycleId ? dataStore.getCycleById(preparingCycleId) : null;
@@ -180,6 +182,10 @@ export const UserManagementView: React.FC = () => {
     (id) => dataStore.getCycleById(id)
   );
 
+  const canAdjustPreparingCapital = isSuperAdmin && !operationalCycleId && !!preparingCycleId &&
+    hasValidFutureCycle && !!preparingCycle && !preparingCycle.isStarting && !preparingCycle.isClosing && !preparingCycle.preparationNeedsReview &&
+    (preparingCycle.previousCycleId ? dataStore.getCycleById(preparingCycle.previousCycleId)?.nextCycleId === preparingCycleId : preparingCycle.isGenesis === true);
+  const canAdjustCapital = canAdjustActiveCycleCapital || canAdjustPreparingCapital;
   const numericCapital = parseFloat(formCapital) || 0;
   const detectedCategory = getCategoryForCapital(numericCapital);
   const isEditingSelfAdmin =
@@ -187,10 +193,7 @@ export const UserManagementView: React.FC = () => {
     editingUser?.participatesInTrading === true;
 
   const canSuperAdminEditCapital =
-    isSuperAdmin &&
-    !!editingUser &&
-    !!config?.preparingCycleId &&
-    !config?.operationalCycleId;
+    canAdjustPreparingCapital && !!editingUser;
 
   const effectiveUserSplit =
     isEditingSelfAdmin
@@ -473,6 +476,7 @@ export const UserManagementView: React.FC = () => {
 
   const handleOpenCapitalAdjustment = (user: UserProfile) => {
     setCapitalAdjustUser(user);
+    setCapitalAdjustContext(canAdjustActiveCycleCapital ? `STARTED:${operationalCycleId}` : `PREPARING:${preparingCycleId}`);
     setCapitalAdjustType('INCREASE');
     setCapitalAdjustValue('');
     setCapitalAdjustReason('');
@@ -482,14 +486,19 @@ export const UserManagementView: React.FC = () => {
   const handleSubmitCapitalAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!capitalAdjustUser || !operationalCycleId) {
-      setCapitalAdjustError('No se encontró el inversionista o el ciclo operativo actual.');
+    if (!capitalAdjustUser || !canAdjustCapital) {
+      setCapitalAdjustError('No hay un ciclo operativo o en preparación disponible para el ajuste.');
       return;
     }
 
-    const rawValue = Number(capitalAdjustValue.replace(/[^0-9.]/g, ''));
+    const actualContext = canAdjustActiveCycleCapital ? `STARTED:${operationalCycleId}` : `PREPARING:${preparingCycleId}`;
+    if (capitalAdjustContext !== actualContext) {
+      setCapitalAdjustError('El estado del ciclo cambió. Cierra y vuelve a abrir el formulario.');
+      return;
+    }
+    const rawValue = Number(capitalAdjustValue);
 
-    if (!Number.isFinite(rawValue) || rawValue <= 0) {
+    if (!Number.isSafeInteger(rawValue) || rawValue <= 0) {
       setCapitalAdjustError(
         capitalAdjustType === 'SET'
           ? 'Ingresa el nuevo capital válido.'
@@ -506,7 +515,7 @@ export const UserManagementView: React.FC = () => {
           ? currentCapital - rawValue
           : rawValue;
 
-    if (proposedCapital < 2_000_000) {
+    if (!Number.isSafeInteger(proposedCapital) || proposedCapital < 2_000_000) {
       setCapitalAdjustError('El capital resultante no puede ser inferior a $2.000.000 COP.');
       return;
     }
@@ -527,7 +536,7 @@ export const UserManagementView: React.FC = () => {
       `Capital actual: ${formatCOP(currentCapital)}\n` +
       `Nuevo capital: ${formatCOP(proposedCapital)}\n` +
       `Bitácora: ${capitalAdjustUser.category} → ${getCategoryForCapital(proposedCapital)}\n\n` +
-      `El cambio aplicará inmediatamente a los NUEVOS trades. Los trades anteriores no serán modificados.`
+      (canAdjustActiveCycleCapital ? `El cambio aplicará inmediatamente a los NUEVOS trades. Los trades anteriores no serán modificados.` : `Se registrará el capital de apertura del ciclo en preparación. Las liquidaciones y trades anteriores no serán modificados.`)
     );
 
     if (!confirmed) return;
@@ -538,22 +547,39 @@ export const UserManagementView: React.FC = () => {
     setReconcileSuccessMsg(null);
 
     try {
-      const result = await firestoreService.adminAdjustActiveCycleCapitalCallable({
-        targetUid: capitalAdjustUser.uid || capitalAdjustUser.id,
-        cycleId: operationalCycleId,
-        adjustmentType: capitalAdjustType,
-        amountCop: capitalAdjustType === 'SET' ? undefined : Math.round(rawValue),
-        targetCapitalCop: capitalAdjustType === 'SET' ? Math.round(rawValue) : undefined,
-        reason: capitalAdjustReason.trim(),
-        clientRequestId: crypto.randomUUID(),
-      });
-
+      const requestId = crypto.randomUUID();
+      const previousCategory = capitalAdjustUser.category;
+      let message: string;
+      let newCategory: BitacoraCategory;
+      if (canAdjustActiveCycleCapital) {
+        const result = await firestoreService.adminAdjustActiveCycleCapitalCallable({
+          targetUid: capitalAdjustUser.id || capitalAdjustUser.uid,
+          cycleId: operationalCycleId,
+          adjustmentType: capitalAdjustType,
+          amountCop: capitalAdjustType === 'SET' ? undefined : rawValue,
+          targetCapitalCop: capitalAdjustType === 'SET' ? rawValue : undefined,
+          expectedCapitalCop: currentCapital,
+          reason: capitalAdjustReason.trim(),
+          clientRequestId: requestId,
+        });
+        message = result.message;
+        newCategory = result.newCategory;
+      } else {
+        const result = await firestoreService.adminUpdateInvestorCapital({
+          targetUid: capitalAdjustUser.id || capitalAdjustUser.uid,
+          currentCapital: proposedCapital,
+          expectedCapitalCop: currentCapital,
+          expectedPreparingCycleId: preparingCycleId || undefined,
+          reason: capitalAdjustReason.trim(),
+          clientRequestId: requestId,
+        });
+        message = result.message;
+        newCategory = result.category;
+      }
       setCapitalAdjustUser(null);
       setCapitalAdjustValue('');
       setCapitalAdjustReason('');
-      setReconcileSuccessMsg(
-        `${result.message} ${result.previousCategory !== result.newCategory ? `Bitácora: ${result.previousCategory} → ${result.newCategory}.` : `Continúa en bitácora ${result.newCategory}.`}`
-      );
+      setReconcileSuccessMsg(`${message} ${previousCategory !== newCategory ? `Bitácora: ${previousCategory} → ${newCategory}.` : `Continúa en bitácora ${newCategory}.`}`);
       setTimeout(() => setReconcileSuccessMsg(null), 8000);
     } catch (err: any) {
       const rawMessage = err?.message || 'No se pudo ajustar el capital operativo.';
@@ -693,7 +719,8 @@ export const UserManagementView: React.FC = () => {
                   : requestedAdminPercentage
               );
 
-        if (capitalChanged || splitChanged) {
+        if (capitalChanged) throw new Error('Usa Ajustar capital para registrar el motivo y conservar la trazabilidad financiera.');
+        if (splitChanged) {
           if (!canSuperAdminEditCapital) {
             throw new Error(
               'El capital y los porcentajes solo pueden ser corregidos por el SuperAdmin mientras el ciclo esta en PREPARING y no existe un ciclo operativo iniciado.'
@@ -708,6 +735,8 @@ export const UserManagementView: React.FC = () => {
 
               currentCapital:
                 requestedCapital,
+              expectedCapitalCop: Number(editingUser.currentCapital),
+              expectedPreparingCycleId: preparingCycleId || undefined,
 
               userPercentage:
                 requestedUserPercentage,
@@ -1443,6 +1472,9 @@ ${directLink}
           <p className="text-xs text-slate-400 mt-1">
             Asignación automática a bitácoras por capital snapshot: 🔵 Azul, 🟢 Verde o ⚫ Negra
           </p>
+          {isSuperAdmin && <p className="mt-2 text-[11px] text-slate-300">
+            {canAdjustActiveCycleCapital ? 'Ajustes de capital disponibles durante el ciclo operativo.' : canAdjustPreparingCapital ? 'Ajustes de capital de apertura disponibles antes de iniciar el ciclo.' : 'Si no hay ciclo disponible, crea y enlaza el siguiente ciclo en preparación antes de ajustar capital. Durante el inicio o cierre se bloquean los cambios.'}
+          </p>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
@@ -1723,11 +1755,11 @@ ${directLink}
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    {canAdjustActiveCycleCapital && user.status === 'ACTIVE' && (user.role === 'USER' || user.participatesInTrading === true) && (
+                    {canAdjustCapital && user.status === 'ACTIVE' && (user.role === 'USER' || user.participatesInTrading === true) && (
                       <button
                         onClick={() => handleOpenCapitalAdjustment(user)}
                         className="p-2 rounded-xl bg-emerald-950/70 hover:bg-emerald-900 text-emerald-300 hover:text-white border border-emerald-500/40 transition cursor-pointer"
-                        title="Ajustar capital en ciclo activo"
+                        title={canAdjustActiveCycleCapital ? 'Ajustar capital en ciclo activo' : 'Ajustar capital antes de iniciar el ciclo'}
                       >
                         <DollarSign className="w-4 h-4" />
                       </button>
@@ -2029,11 +2061,11 @@ ${directLink}
                         </button>
                       )}
 
-                      {canAdjustActiveCycleCapital && user.status === 'ACTIVE' && (user.role === 'USER' || user.participatesInTrading === true) && (
+                      {canAdjustCapital && user.status === 'ACTIVE' && (user.role === 'USER' || user.participatesInTrading === true) && (
                         <button
                           onClick={() => handleOpenCapitalAdjustment(user)}
                           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/40 text-emerald-300 hover:text-white transition cursor-pointer"
-                          title="Ajustar capital desde este momento dentro del ciclo activo"
+                          title={canAdjustActiveCycleCapital ? 'Ajustar capital en ciclo activo' : 'Ajustar capital de apertura'}
                         >
                           <DollarSign className="w-3.5 h-3.5" />
                           <span>Ajustar capital</span>
@@ -2099,7 +2131,7 @@ ${directLink}
                 <DollarSign className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-extrabold text-slate-100">Ajustar capital operativo</h3>
+                <h3 className="text-base font-extrabold text-slate-100">{canAdjustActiveCycleCapital ? 'Ajustar capital operativo' : 'Ajustar capital de apertura'}</h3>
                 <p className="text-xs text-slate-400">
                   {capitalAdjustUser.fullName} · {capitalAdjustUser.userCode}
                 </p>
@@ -2209,7 +2241,7 @@ ${directLink}
             </div>
 
             <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
-              <strong>Aplicación inmediata:</strong> los nuevos trades usarán el capital actualizado. Los trades ya registrados conservarán su capital, TRM y destinatarios históricos.
+              {canAdjustActiveCycleCapital ? <><strong>Aplicación inmediata:</strong> los nuevos trades usarán el capital actualizado. Los trades anteriores se conservan.</> : <><strong>Antes del inicio:</strong> el ajuste queda registrado para el siguiente ciclo en preparación. No cambia el cierre anterior.</>}
             </div>
 
             {capitalAdjustError && (
@@ -2441,7 +2473,7 @@ ${directLink}
                         ? 'bg-emerald-950 text-emerald-300 border-emerald-500/30'
                         : 'bg-blue-950 text-blue-300 border-blue-500/30'
                     }`}>
-                      {canSuperAdminEditCapital ? 'Editable SuperAdmin' : 'Solo Lectura'}
+                      Solo lectura · Ajustar capital
                     </span>
                   </div>
 
@@ -2451,7 +2483,7 @@ ${directLink}
                       type="number"
                       min="2000000"
                       step="1"
-                      disabled={!canSuperAdminEditCapital}
+                      disabled
                       value={formCapital}
                       onChange={(e) => setFormCapital(e.target.value)}
                       className={`w-full border rounded-lg pl-7 pr-3 py-2 font-mono font-bold text-sm ${
@@ -2470,8 +2502,8 @@ ${directLink}
                     <Lock className="w-3.5 h-3.5 shrink-0" />
                     <span>
                       {canSuperAdminEditCapital
-                        ? 'El SuperAdmin puede corregir el capital antes de iniciar el ciclo. La bitácora se recalcula automáticamente.'
-                        : 'Capital bloqueado mientras existe un ciclo operativo iniciado.'}
+                        ? 'Utiliza Ajustar capital para registrar el movimiento antes del inicio.'
+                        : 'Utiliza Ajustar capital durante el ciclo operativo. Si no existe un ciclo disponible, prepara el siguiente primero.'}
                     </span>
                   </p>
 
