@@ -976,6 +976,8 @@ const OperationalBitacoraView: React.FC<AdminBitacoraViewProps & { currentCycle:
 
       <SelfAdminTradingCards results={viewMode === 'preview' ? [] : cycleUserResults} mode={viewMode} />
 
+      {isClosed && isSuperAdmin && <ConsolidatedInvestorLiquidations key={currentCycle.cycleId} cycle={currentCycle} results={cycleUserResults} profiles={dataStore.getUsers()} breakdown={closedGroupBreakdown} />}
+
       {/* Category Selection Cards / Tabs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {categories.map((cat) => {
@@ -2255,6 +2257,43 @@ function reconcileClosedTradeGroups(cycle: MonthlyCycle, operations: DailyGroupO
   if (!near(totals.gross,summary.totalGrossCop) || !near(totals.profit,summary.totalUsersProfitCop) || !near(totals.commission,summary.totalAdminCommissionCop)) return undefined;
   return groups;
 }
+
+// A single official liquidation per participant, independent of the current group.
+// The reconciled breakdown is explanatory only. No disbursement, write or new calculation of the official profit.
+function consolidatedInvestorRows(results: CycleUserResult[], breakdown: ReturnType<typeof reconcileClosedTradeGroups>) {
+  if (!breakdown) return undefined;
+  return results.map((result, i) => {
+    const initial = result.initialCycleCapitalCop ?? result.cycleCapitalCop;
+    const final = result.currentCycleCapitalCop ?? result.groupCapitalCop ?? result.cycleCapitalCop;
+    const groups = Array.from(breakdown.entries()).flatMap(([key, group]) => {
+      const row = group.rows.get(i);
+      return row && row.result.id === result.id ? [{key, ...row}] : [];
+    });
+    const changed = initial !== final || Number(result.capitalAdjustmentCount || 0) > 0 || groups.some(g => g.key !== `${result.cycleCategory}_${final}`);
+    return {result, initial, final, changed, groups};
+  });
+}
+
+const ConsolidatedInvestorLiquidations: React.FC<{cycle: MonthlyCycle; results: CycleUserResult[]; profiles: UserProfile[]; breakdown: ReturnType<typeof reconcileClosedTradeGroups>}> = ({cycle, results, profiles, breakdown}) => {
+  const {isSuperAdmin} = useAuth();
+  const [onlyChanged, setOnlyChanged] = useState(true);
+  const [queryText, setQueryText] = useState('');
+  if (!isSuperAdmin || cycle.status !== 'CLOSED') return null;
+  const rows = consolidatedInvestorRows(results, breakdown);
+  const q = queryText.trim().toLowerCase();
+  const filtered = (rows ?? []).filter(row => (!onlyChanged || row.changed) && (!q || `${row.result.userName || ''} ${row.result.userCode || ''} ${row.initial} ${row.final}`.toLowerCase().includes(q))).sort((a,b)=>String(a.result.userName || a.result.userCode || '').localeCompare(String(b.result.userName || b.result.userCode || ''),'es'));
+  return <details className="rounded-2xl border border-emerald-500/30 bg-slate-900 p-4 space-y-3 text-slate-100">
+    <summary className="cursor-pointer font-bold text-sm text-emerald-300">Liquidación consolidada por inversionista · Ganancias del ciclo</summary>
+    <p className="text-xs text-slate-400">{cycle.name}. Una sola liquidación oficial por persona, aunque haya cambiado varias veces de capital o bitácora. El desglose usa el capital original de cada TRADE y la TRM definitiva del cierre.</p>
+    <p className="text-xs text-amber-300">Ganancia liquidada no equivale a saldo pendiente de pago. Antes de consignar, concilia reinversiones y desembolsos registrados y transferencias reales. El SuperAdmin participa con ganancias propias; no se suman sus comisiones administrativas al pago individual.</p>
+    {!rows ? <p className="text-xs text-amber-300">No se ha verificado la conciliación completa de este ciclo. Consulta el informe oficial y no uses este desglose para pagos.</p> : <>
+      <div className="flex flex-wrap items-center gap-3 text-xs"><label className="flex items-center gap-2"><input type="checkbox" checked={onlyChanged} onChange={e=>setOnlyChanged(e.target.checked)} /> Solo inversionistas con cambios de capital / grupo</label><input aria-label="Buscar liquidación individual" placeholder="Buscar nombre, código o capital" className="rounded-lg border border-slate-700 bg-slate-950 p-2 flex-1 min-w-[180px]" value={queryText} onChange={e=>setQueryText(e.target.value)} /><span className="text-slate-400">{filtered.length} de {rows.length} liquidaciones · {rows.filter(r=>r.changed).length} con cambios identificados</span></div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs"><div className="bg-slate-950 rounded-lg p-3">Ganancia oficial de la selección<strong className="block text-emerald-300">{savedCop(filtered.reduce((s,r)=>s+r.result.userProfitCop,0))}</strong></div><div className="bg-slate-950 rounded-lg p-3">Comisión administrativa de la selección<strong className="block text-amber-300">{savedCop(filtered.reduce((s,r)=>s+r.result.adminCommissionCop,0))}</strong></div><div className="bg-slate-950 rounded-lg p-3">TRM definitiva<strong className="block">{cycle.closingTrm != null ? formatTRM(cycle.closingTrm) : 'Consultar resumen oficial'}</strong></div></div>
+      {!filtered.length && <p className="text-xs text-slate-400">No hay coincidencias. Desactiva el filtro para consultar todos los participantes.</p>}
+      <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[860px]"><thead className="text-slate-400"><tr><th className="p-2">Inversionista</th><th className="p-2">Capital inicial</th><th className="p-2">Capital al cierre</th><th className="p-2">USD todo el ciclo</th><th className="p-2">Bruto oficial</th><th className="p-2">Ganancia oficial total</th><th className="p-2">Comisión Admin</th><th className="p-2">Desglose</th></tr></thead><tbody className="divide-y divide-slate-800">{filtered.map(({result,initial,final,groups})=><tr key={result.id}><td className="p-2"><strong>{result.userName || result.userCode || 'Identidad sin nombre'}</strong><span className="block text-slate-400">{result.userCode}</span>{isSelfAdminResult(result,profiles) && <span className="block text-amber-300">SuperAdmin · Ganancia propia</span>}</td><td className="p-2">{savedCop(initial)}</td><td className="p-2">{savedCop(final)}</td><td className="p-2">{formatUSD(result.totalUsdOperated)}</td><td className="p-2">{savedCop(result.totalGrossCop)}</td><td className="p-2 text-emerald-300 font-bold">{savedCop(result.userProfitCop)}</td><td className="p-2 text-amber-300">{savedCop(result.adminCommissionCop)}</td><td className="p-2"><details><summary className="cursor-pointer text-blue-300">Ver {groups.length} grupos</summary>{groups.map(g=><div key={g.key} className="border border-slate-800 rounded-lg p-2 my-1 space-y-1"><strong>{g.key.split('_')[0]} · {savedCop(Number(g.key.split('_')[1]))}</strong><div>USD: {formatUSD(g.usd)}</div><div>Bruto: {savedCop(g.gross)}</div><div className="text-emerald-300">Ganancia: {savedCop(g.profit)}</div><div className="text-amber-300">Comisión: {savedCop(g.commission)}</div></div>)}{!groups.length && <span className="text-slate-400">Sin operaciones atribuidas.</span>}</details></td></tr>)}</tbody></table></div>
+    </>}
+  </details>;
+};
 
 const BITACORA_CATEGORIES: BitacoraCategory[] = ['AZUL', 'VERDE', 'NEGRA'];
 const categoryStyle = (category: BitacoraCategory) => category === 'AZUL' ? 'text-blue-300 border-blue-500/30 bg-blue-950/40' : category === 'VERDE' ? 'text-emerald-300 border-emerald-500/30 bg-emerald-950/40' : 'text-slate-200 border-slate-600 bg-slate-950/60';
