@@ -25,7 +25,7 @@ import { fetchLiveTRM } from './lib/trmService';
 import { dataStore } from './lib/dataStore';
 import { ensureAutoNotificationPermission } from './lib/pushNotifications';
 
-const MainLayout: React.FC = () => {
+const MainLayout: React.FC<{ splashFinished: boolean }> = ({ splashFinished }) => {
   const { currentUser, isSuperAdmin, isAuthLoading } = useAuth();
   const [activeTab, setActiveTab] = useState<string>('monthly_closure');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
@@ -181,7 +181,7 @@ const MainLayout: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#05080f] text-slate-100 flex selection:bg-amber-500/30 selection:text-amber-200 w-full overflow-x-clip">
-      {currentUser.role === 'USER' && currentUser.uid && <WelcomeAudioPlayer key={currentUser.uid} uid={currentUser.uid} />}
+      {currentUser.role === 'USER' && currentUser.uid && <WelcomeAudioPlayer key={currentUser.uid} uid={currentUser.uid} splashFinished={splashFinished} />}
       {/* Sidebar Navigation matching the exact user mockup */}
       <Sidebar
         activeTab={activeTab}
@@ -272,10 +272,12 @@ const MainLayout: React.FC = () => {
 };
 
 export default function App() {
+  const [splashFinished, setSplashFinished] = useState(false);
+  const finishSplash = React.useCallback(() => setSplashFinished(true), []);
   return (
     <AuthProvider>
-      <MainLayout />
-      <AppSplash />
+      <MainLayout splashFinished={splashFinished} />
+      <AppSplash onFinished={finishSplash} />
     </AuthProvider>
   );
 }

@@ -4,7 +4,7 @@ const START_EXIT_MS = 3200;
 const REMOVE_MS = 3560;
 const FAILSAFE_MS = 5000;
 
-export const AppSplash: React.FC = () => {
+export const AppSplash: React.FC<{ onFinished: () => void }> = ({ onFinished }) => {
   const [isVisible, setIsVisible] = React.useState(true);
   const [isLeaving, setIsLeaving] = React.useState(false);
 
@@ -45,6 +45,10 @@ export const AppSplash: React.FC = () => {
       window.clearTimeout(failsafeTimer);
     };
   }, []);
+
+  React.useEffect(() => {
+    if (!isVisible) onFinished();
+  }, [isVisible, onFinished]);
 
   if (!isVisible) {
     return null;
