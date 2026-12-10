@@ -5,6 +5,7 @@ import { Sidebar } from './components/Sidebar';
 import { AdminDashboard } from './components/AdminDashboard';
 import { MonthlyClosureView } from './components/MonthlyClosureView';
 import { AdminBitacoraView } from './components/AdminBitacoraView';
+import { WelcomeAudioPlayer } from './components/WelcomeAudioPlayer';
 import { UserManagementView } from './components/UserManagementView';
 import { ReinvestmentsView } from './components/ReinvestmentsView';
 import { AuditLogsView } from './components/AuditLogsView';
@@ -180,6 +181,7 @@ const MainLayout: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#05080f] text-slate-100 flex selection:bg-amber-500/30 selection:text-amber-200 w-full overflow-x-clip">
+      {currentUser.role === 'USER' && currentUser.uid && <WelcomeAudioPlayer key={currentUser.uid} uid={currentUser.uid} />}
       {/* Sidebar Navigation matching the exact user mockup */}
       <Sidebar
         activeTab={activeTab}

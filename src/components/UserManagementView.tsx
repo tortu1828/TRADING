@@ -31,6 +31,7 @@ import { useAuth } from '../context/AuthContext';
 import { BitacoraCategory, UserProfile, UserStatus } from '../types';
 import { formatCOP, getCategoryForCapital } from '../lib/financialEngine';
 import { ExcelBitacoraImportModal } from './ExcelBitacoraImportModal';
+import { WelcomeAudioAdmin } from './WelcomeAudioAdmin';
 import { InvestorApplicationsView } from './InvestorApplicationsView';
 import { createFirebaseAuthUser } from '../lib/firebase';
 import { firestoreService } from '../lib/firestoreService';
@@ -1231,6 +1232,8 @@ ${directLink}
           )}
         </button>
       </div>
+
+      {isSuperAdmin && <WelcomeAudioAdmin />}
 
       {/* PARTICIPACIÓN FINANCIERA SUPERADMIN */}
       {isSuperAdmin && (

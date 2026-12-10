@@ -14515,3 +14515,8 @@ exports.supportGetUserContextCallable = onCall(
     }
   }
 );
+
+// Welcome audio — isolated from financial operations.
+const welcomeAudioHandlers = require('./welcomeAudio').createWelcomeAudio({admin, db, HttpsError});
+exports.adminWelcomeAudioCallable = onCall({region:'us-central1', cors:true, memory:'512MiB', concurrency:2, timeoutSeconds:120, maxInstances:4}, welcomeAudioHandlers.adminHandler);
+exports.getWelcomeAudioCallable = onCall({region:'us-central1', cors:true, memory:'512MiB', concurrency:2, timeoutSeconds:60, maxInstances:8}, welcomeAudioHandlers.userHandler);
