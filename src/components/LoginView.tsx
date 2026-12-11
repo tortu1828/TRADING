@@ -22,6 +22,7 @@ import { EasyTradersLogo } from './EasyTradersLogo';
 import { dataStore } from '../lib/dataStore';
 import { sendFirebasePasswordReset } from '../lib/firebase';
 import { firestoreService } from '../lib/firestoreService';
+import { prepareWelcomeAudioOnLogin } from './WelcomeAudioPlayer';
 
 interface LoginViewProps {
   onSuccess?: () => void;
@@ -129,6 +130,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess, initialMode = '
       return;
     }
 
+    // Prepare the sound within the existing trusted login gesture, before Firebase awaits.
+    prepareWelcomeAudioOnLogin(e.nativeEvent);
     setLoading(true);
     try {
       const res = await loginWithCredentials(emailOrCode.trim(), password);
